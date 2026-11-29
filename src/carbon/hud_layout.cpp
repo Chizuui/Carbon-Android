@@ -22,7 +22,7 @@ namespace {
 constexpr uint32_t kCFEng = 0x46A7C8;  // cFEng's instance, its first field the FEngine
 constexpr uint32_t kFirstPackage = 0xE4;  // FEngine's, each one's next at +8
 constexpr uint32_t kPackageNext = 0x8, kPackageName = 0xC, kPackageObjects = 0x4C;
-constexpr uint32_t kObjectNext = 0x4, kObjectHash = 0x10, kObjectType = 0x18, kObjectData = 0x2C;
+constexpr uint32_t kObjectNext = 0x4, kObjectHash = 0x10, kObjectType = 0x18, kObjectFlags = 0x1C, kObjectData = 0x2C;
 constexpr uint32_t kGroupCount = 0x60, kGroupObjects = 0x64;
 constexpr uint32_t kTypeGroup = 5;
 constexpr uint32_t kDataX = 0x1C, kDataY = 0x20;
@@ -76,7 +76,8 @@ void SetFloat(uint32_t va, float f) {
     kernel::W32(va, b);
 }
 
-void Move(uint32_t data, float dx, float dy, std::unordered_map<uint32_t, Moved>& seen) {
+void Move(uint32_t object, float dx, float dy, std::unordered_map<uint32_t, Moved>& seen) {
+    uint32_t data = Peek(object + kObjectData);
     if (!data || !mem::IsCommitted(data) || !mem::IsCommitted(data + kDataY + 3)) return;
     float x = Float(data + kDataX), y = Float(data + kDataY);
     Moved m{x, y, x, y};
@@ -85,25 +86,45 @@ void Move(uint32_t data, float dx, float dy, std::unordered_map<uint32_t, Moved>
     m.set_y = m.y + dy;
     if (m.set_x != x) SetFloat(data + kDataX, m.set_x);
     if (m.set_y != y) SetFloat(data + kDataY, m.set_y);
+    // match FEng's position setter so its cached render transform is rebuilt
+    if (m.set_x != x || m.set_y != y)
+        kernel::W32(object + kObjectFlags, Peek(object + kObjectFlags) | 0x400000);
     seen[data] = m;
 }
 
 void Walk(uint32_t first, int count, int& budget, std::unordered_map<uint32_t, Moved>& seen,
-          float parent_dx = 0.0f, float parent_dy = 0.0f) {
+          float parent_dx = 0.0f, float parent_dy = 0.0f, float parent_y = 0.0f) {
     for (uint32_t o = first; o && budget-- > 0 && count != 0; o = Peek(o + kObjectNext), count--) {
         uint32_t hash = Peek(o + kObjectHash);
+        if (hash == 0x7EB39D03) {  // parked minimap icon group; its largest child is 32 pixels high
+            uint32_t data = Peek(o + kObjectData);
+            if (data && mem::IsCommitted(data) && mem::IsCommitted(data + kDataY + 3)) {
+                float x = Float(data + kDataX), y = Float(data + kDataY);
+                auto it = g_moved.find(data);
+                if (it != g_moved.end() && it->second.set_x == x && it->second.set_y == y)
+                    y = it->second.y;
+                // the game parks these animated icons below its 480-high viewport
+                bool offscreen = y + parent_y >= 256.0f;
+                Move(o, offscreen ? -parent_dx : 0.0f, offscreen ? -parent_dy : 0.0f, seen);
+            }
+            continue;
+        }
         bool stop = false;
-        float child_dx = parent_dx, child_dy = parent_dy;
+        float child_dx = parent_dx, child_dy = parent_dy, child_y = parent_y;
         for (const Piece& p : kPieces) {
             if (p.hash == hash) {
                 float target_dx = g_hud_x[p.item].load();
                 float target_dy = g_hud_y[p.item].load();
-                Move(Peek(o + kObjectData), target_dx - parent_dx, target_dy - parent_dy, seen);
-                // 0x1603009E parents WINGMAN_PIP_CONTROL (0x9F569138), so keep walking its children
-                // with the minimap offset so Crew Bar can cancel it out and move independently.
-                if (hash == 0x1603009Eu) {
+                Move(o, target_dx - parent_dx, target_dy - parent_dy, seen);
+                // walk the icon group to keep its offscreen animated icons parked
+                // 0x1603009E also parents the independently movable wingman bar
+                if (hash == 0x1603009Eu || hash == 0x00A1A862u) {
                     child_dx = target_dx;
                     child_dy = target_dy;
+                    if (hash == 0x00A1A862u) {
+                        auto it = seen.find(Peek(o + kObjectData));
+                        if (it != seen.end()) child_y = it->second.y;
+                    }
                 } else {
                     stop = true;
                 }
@@ -111,7 +132,7 @@ void Walk(uint32_t first, int count, int& budget, std::unordered_map<uint32_t, M
             }
         }
         if (!stop && Peek(o + kObjectType) == kTypeGroup)
-            Walk(Peek(o + kGroupObjects), int(Peek(o + kGroupCount)), budget, seen, child_dx, child_dy);
+            Walk(Peek(o + kGroupObjects), int(Peek(o + kGroupCount)), budget, seen, child_dx, child_dy, child_y);
     }
 }
 

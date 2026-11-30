@@ -8,6 +8,7 @@
 #include "common/aspect.h"
 #include "core/log.h"
 #include "cpu/x86_ops.h"
+#include "gpu/texture.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 namespace dispatch {
@@ -127,6 +128,13 @@ void ApplyGraphicsSwitches() {
     g_env_cube_tex = kEnvCubeTexture;
     g_static_env_tex = kStaticEnvTexture;
     g_garage_env_tex = kGarageEnvTexture;
+    // HEADLIGHTS is an asymmetric projected texture; Vulkan balances its two sides on upload.
+    uint32_t record = IsCommittedRange(0x45D328, 4) ? kernel::R32(0x45D328) : 0;
+    uint32_t object = IsCommittedRange(record, 4) ? kernel::R32(record) : 0;
+    gpu::TextureDesc headlight;
+    g_headlight_data = object <= UINT32_MAX - 0x14 && IsCommittedRange(object + 0x14, 20) &&
+                               gpu::Describe(object + 0x14, headlight)
+                           ? headlight.data : 0;
 }
 
 // Carbon cheats:

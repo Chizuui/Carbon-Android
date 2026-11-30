@@ -566,6 +566,7 @@ struct Tex {
     TextureDesc d;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     bool decode = false;  // DXT decoded on the CPU
+    bool headlight_sym = false;  // Carbon's asymmetric HEADLIGHTS texture, balanced on upload
     uint32_t levels = 1;
     uint64_t sig = 0;     // sampled, every frame it is drawn
     uint64_t whole = 0;   // all of it, every few frames (BindGuestTexture)
@@ -3256,6 +3257,17 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
             uint32_t pitch;
             DecodeLevel(d, l, f, p, colours, px, pitch);
             uint32_t mw = std::max(tx.img.w >> l, 1u), mh = std::max(tx.img.h >> l, 1u), md = std::max(tx.img.d >> l, 1u);
+            if (tx.headlight_sym) {
+                for (uint32_t y = 0; y < mh; ++y) {
+                    uint8_t* row = px.data() + size_t(y) * pitch;
+                    for (uint32_t x = 0; x < mw / 2; ++x) {
+                        uint8_t* left = row + x * 4;
+                        uint8_t* right = row + (mw - 1 - x) * 4;
+                        for (unsigned c = 0; c < 4; ++c)
+                            left[c] = right[c] = uint8_t((unsigned(left[c]) + right[c] + 1) / 2);
+                    }
+                }
+            }
             const std::vector<uint8_t>* src = &px;
             if (tx.decode) {
                 DecodeDxt(fi.host, px, pitch, mw, mh, md, decoded);
@@ -3293,7 +3305,9 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     bool same = SameTexture(tx, d);
     if (!same && !CreateTexture(tx, d, fi, key)) return VK_NULL_HANDLE;
     Tex& t = textures_[key];
-    if (t.frame != presents_ + 1 || !same || t.palette != palette.hash) {
+    bool headlight_sym = d.data && d.data == game::g_headlight_data.load(std::memory_order_relaxed) &&
+                         d.format == 0x06 && d.width == 128 && d.height == 64 && d.depth == 1 && !d.cube;
+    if (t.frame != presents_ + 1 || !same || t.palette != palette.hash || t.headlight_sym != headlight_sym) {
         t.frame = presents_ + 1;
         t.palette = palette.hash;
         // sampled each frame, whole every kWholeEvery frames, staggered: every texture hashed whole each frame was most
@@ -3308,10 +3322,11 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
         uint64_t every = t.calm >= kCalmTurns ? kWholeCalm : kWholeEvery;
         bool turn = total > kSigSamples * kSigSampleBytes && (presents_ + (d.data >> 7)) % every == 0;
         uint64_t whole = turn ? MemSig(d.data, total) ^ extra : t.whole;
-        if (sig != t.sig || whole != t.whole || !same) {
+        if (sig != t.sig || whole != t.whole || !same || t.headlight_sym != headlight_sym) {
             t.sig = sig;
             t.whole = turn ? whole : MemSig(d.data, total) ^ extra;
             t.calm = 0;
+            t.headlight_sym = headlight_sym;
             UploadTexture(t, d, fi, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), palette.va ? palette.colours : nullptr);
         } else if (turn && t.calm < kCalmTurns) {
             t.calm++;

@@ -23,10 +23,10 @@ std::string F(const char* fmt, ...) {
 const char* kCommonHead = R"(
 struct VOut {
     float4 pos : SV_Position;
-    float4 d0 : COLOR0;
-    float4 d1 : COLOR1;
-    float4 b0 : COLOR2;
-    float4 b1 : COLOR3;
+    min16float4 d0 : COLOR0;
+    min16float4 d1 : COLOR1;
+    min16float4 b0 : COLOR2;
+    min16float4 b1 : COLOR3;
     float4 tc0 : TEXCOORD0;
     float4 tc1 : TEXCOORD1;
     float4 tc2 : TEXCOORD2;
@@ -263,8 +263,23 @@ struct In {
 };
 In ParseIn(uint32_t v) { return {v & 0xF, v & 0x10, v & 0xE0}; }
 
+// The combiners worked in 9 bits: 16 bit floats hold their colours, and a phone's GPU does twice as many of them a clock.
+// Not where a texel's bits are taken apart again: the dot product and bump stages, a clip plane, the mux
+bool HalfPrecision(const PixelKey& k) {
+    if (!k.programmable) return true;
+    constexpr uint32_t kLastPlainMode = 4;
+    for (int i = 0; i < 4; i++)
+        if (((k.tex_modes >> (i * 5)) & 0x1F) > kLastPlainMode) return false;
+    constexpr uint32_t kMux = 4u << 12;
+    uint32_t n = std::min<uint32_t>(k.count & 0xFF, 8);
+    for (uint32_t i = 0; i < n; i++)
+        if ((k.rgb_out[i] | k.a_out[i]) & kMux) return false;
+    return true;
+}
+
 struct Ps {
     const PixelKey& k;
+    const char* real = "float";  // the registers' type
     int stage = 0;
     std::string e, f;  // final combiner E F for EF_PROD
     bool clamp_sum = false, inv_v1 = false, inv_r0 = false;
@@ -343,7 +358,8 @@ struct Ps {
         // fl: 1 cd dot, 2 ab dot, 4 mux, 0x38 mapping, 0x40 and 0x80 blue to alpha
         uint32_t cd_dst = output & 0xF, ab_dst = (output >> 4) & 0xF, sum_dst = (output >> 8) & 0xF, fl = output >> 12;
         const char* m = alpha ? "a" : "rgb";
-        const char* T = alpha ? "float" : "float3";
+        const std::string type = std::string(real) + (alpha ? "" : "3");
+        const char* T = type.c_str();
         const char* n = alpha ? "a" : "c";
         std::string A = Input(a, alpha), B = Input(b, alpha), C = Input(c, alpha), D = Input(d, alpha);
         std::string ab = (fl & 2) ? "dot(" + A + ", " + B + ")" : "(" + A + " * " + B + ")";
@@ -481,13 +497,14 @@ const char* kPsTail = R"(float4 spreadtap(Texture2D t, SamplerState s, float2 uv
         }
     return c / (n * n);
 }
-void alphatest(float a) {
-    int f = (int)misc.y;
-    int v = (int)round(a * 255), r = (int)misc.x;
-    bool ok = f == 0 ? false : f == 1 ? v < r : f == 2 ? v == r : f == 3 ? v <= r : f == 4 ? v > r : f == 5 ? v != r : f == 6 ? v >= r : true;
-    if (!ok) discard;
-}
 )";
+
+std::string AlphaTest(uint32_t test) {
+    static const char* const kOps[8] = {"", "", "<", "==", "<=", ">", "!=", ">="};
+    if (!test) return {};
+    if (test == 1) return "discard;\n";
+    return F("if (!((int)round(outc.a * 255) %s (int)misc.x)) discard;\n", kOps[test & 7]);
+}
 
 std::string PsHelpers() { return kPsSbyte + Hooks().Shadow() + kPsTail; }
 
@@ -593,6 +610,9 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
     }
     k.flat = s.simple[kMShadeMode >> 2] == 0x1D00;  // D3DSHADE_FLAT
     k.two_sided = s.rs[kRsTwoSidedLighting] != 0;
+    constexpr uint32_t kCmpNever = 0x200, kCmpAlways = 0x207;
+    uint32_t func = s.simple[kMAlphaFunc >> 2];
+    if (s.simple[kMAlphaTestEnable >> 2] && func >= kCmpNever && func < kCmpAlways) k.alpha_test = func - kCmpNever + 1;
     if (s.ps) {
         // the combiners as the GPU has them: SetPixelShader loads the definition into these registers, and the
         // title's pixel shader render states change them after it (Most Wanted sets its combiners that way)
@@ -848,13 +868,23 @@ std::string PixelHlsl(const PixelKey& k) {
     }
     s += F("float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n");
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
-    s += k.two_sided ? "    float4 v0 = front ? i.d0 : i.b0, v1 = front ? i.d1 : i.b1;\n" : "    float4 v0 = i.d0, v1 = i.d1;\n";
+    const char* real = HalfPrecision(k) ? "min16float" : "float";
+    s += F(k.two_sided ? "    %s4 v0 = front ? i.d0 : i.b0, v1 = front ? i.d1 : i.b1;\n" : "    %s4 v0 = i.d0, v1 = i.d1;\n", real);
     s += "    if (misc.w == 0) v1 = float4(0, 0, 0, 1);\n";
-    s += "    float4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n";
+    s += F("    %s4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n", real);
+    // stage i's texel, fetched as a float4 of its own first: glslang takes the precision of what a sample is assigned to
+    // down into its coordinates too, and 16 bits do not address a texture
+    auto fetched = [&](const std::string& code, int i) {
+        std::string from = F("float4 t%d = ", i), out = code;
+        size_t at = out.find(from);
+        if (at == std::string::npos || real[0] == 'f') return out;
+        out.replace(at, from.size(), F("float4 h%d = ", i));
+        return out + F("%s4 t%d = h%d;\n", real, i, i);
+    };
     std::string body;
     if (k.programmable) {
         for (int i = 0; i < 4; i++) {
-            body += TexFetch(k, i);
+            body += fetched(TexFetch(k, i), i);
             body += Hooks().Fetched(k.tex[i], i);
         }
         for (int i = 0; i < 4; i++) {
@@ -863,8 +893,8 @@ std::string PixelHlsl(const PixelKey& k) {
             if (fetch && ((k.alphakill >> i) & 1)) body += F("if (t%d.a == 0) discard;\n", i);
         }
         uint32_t mode0 = k.tex_modes & 0x1F;
-        body += F("float4 r0 = float4(0, 0, 0, %s), r1 = 0;\n", mode0 ? "t0.a" : "1");
-        Ps ps{k};
+        body += F("%s4 r0 = float4(0, 0, 0, %s), r1 = 0;\n", real, mode0 ? "t0.a" : "1");
+        Ps ps{k, real};
         uint32_t n = std::min<uint32_t>(k.count & 0xFF, 8);
         for (uint32_t st = 0; st < n; st++) {
             ps.stage = int(st);
@@ -885,40 +915,41 @@ std::string PixelHlsl(const PixelKey& k) {
             std::string A = ps.Input(ParseIn(k.final_abcd >> 24), false), B = ps.Input(ParseIn((k.final_abcd >> 16) & 0xFF), false),
                         C = ps.Input(ParseIn((k.final_abcd >> 8) & 0xFF), false), D = ps.Input(ParseIn(k.final_abcd & 0xFF), false),
                         G = ps.Input(ParseIn((k.final_efg >> 8) & 0xFF), true);
-            body += "float4 outc;\n";
+            body += F("%s4 outc;\n", real);
             body += "outc.rgb = " + D + " + lerp(" + C + ", " + B + ", " + A + ");\n";
             body += "outc.a = " + G + ";\n";
         } else {
-            body += "float4 outc = float4(lerp(fogin.rgb, r0.rgb, fogin.a), r0.a);\n";
+            body += F("%s4 outc = float4(lerp(fogin.rgb, r0.rgb, fogin.a), r0.a);\n", real);
         }
     } else {
-        body += "float4 cur = v0, tmp = 0;\n";
+        body += F("%s4 cur = v0, tmp = 0;\n", real);
         for (int i = 0; i < 4; i++) {
             const uint32_t* f = k.ff[i];
             if (f[0] <= 1) break;
             const TexInfo& t = k.tex[i];
             std::string uv = TexUv(t, i, (k.proj >> i) & 1 ? F("tc%d.xy / tc%d.w", i, i) : F("tc%d.xy", i));
-            std::string cube;
+            std::string cube, texel;
             if (t.shadow)
-                body += F("float4 t%d = shadow(tex%d, smp%d, ", i, i, i) + TexUv(t, i, F("tc%d.xy / tc%d.w", i, i)) +
+                texel = F("float4 t%d = shadow(tex%d, smp%d, ", i, i, i) + TexUv(t, i, F("tc%d.xy / tc%d.w", i, i)) +
                         F(", tc%d.z / tc%d.w, %d, i.pos.xy, texsize[%d].xy);\n", i, i, t.shadow, i);
             else if (t.kind == kTex2D && (t.flags & kTexWide))
-                body += F("float4 t%d = spreadtap(tex%d, smp%d, %s, spread[%d], %s);\n", i, i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
-            else if (t.kind == kTex2D) body += F("float4 t%d = tex%d.Sample(smp%d, %s);\n", i, i, i, uv.c_str());
-            else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("float4 t%d = %s;\n", i, cube.c_str());
-            else if (t.kind) body += F("float4 t%d = tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
-            else body += F("float4 t%d = float4(1,1,1,1);\n", i);
+                texel = F("float4 t%d = spreadtap(tex%d, smp%d, %s, spread[%d], %s);\n", i, i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
+            else if (t.kind == kTex2D) texel = F("float4 t%d = tex%d.Sample(smp%d, %s);\n", i, i, i, uv.c_str());
+            else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) texel = F("float4 t%d = %s;\n", i, cube.c_str());
+            else if (t.kind) texel = F("float4 t%d = tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
+            else texel = F("float4 t%d = float4(1,1,1,1);\n", i);
+            body += fetched(texel, i);
             body += Hooks().Fetched(t, i);
             if ((k.alphakill >> i) & 1) body += F("if (t%d.a == 0) discard;\n", i);
             const char* dst = f[8] == 5 ? "tmp" : "cur";
             std::string rgb = FfOp(f[0], FfArg(f[1], i, false), FfArg(f[2], i, false), FfArg(f[3], i, false), i, false);
             std::string a = f[4] <= 1 ? std::string("cur.a") : FfOp(f[4], FfArg(f[5], i, true), FfArg(f[6], i, true), FfArg(f[7], i, true), i, true);
-            body += F("{ float3 c3 = saturate(%s); float c1 = saturate(%s); %s = float4(c3, c1); }\n", rgb.c_str(), a.c_str(), dst);
+            body += F("{ %s3 c3 = saturate(%s); %s c1 = saturate(%s); %s = float4(c3, c1); }\n", real, rgb.c_str(), real, a.c_str(), dst);
         }
         body += "cur.rgb = saturate(cur.rgb + v1.rgb);\n";
-        body += "float4 outc = float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
+        body += F("%s4 outc = float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n", real);
     }
-    body += "alphatest(outc.a);\n" + Hooks().Output() + "return outc;\n}\n";
+    body += AlphaTest(k.alpha_test) + Hooks().Output() + "return outc;\n}\n";
     s += body;
     return k.quad ? QuadHlsl(std::move(s)) : s;
 }

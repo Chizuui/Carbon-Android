@@ -22,6 +22,7 @@
 #include "core/diag.h"
 #include "d3d/gpu_frame.h"
 #include "gpu/backend.h"
+#include "gpu/shaders.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
 #include "kernel/memory.h"
@@ -868,6 +869,8 @@ void LogPerf(uint64_t gpu_wait_ns, uint64_t pace_ns) {
 }
 }  // namespace
 
+static PerfClock::time_point g_frame_begin;  // the title's thread, after the last frame's waits
+
 HLE_STDCALL(D3DDevice_Swap, 1) {
     game::WaitWhileUnfocused();
     app::SplashFirstFrame();
@@ -909,12 +912,17 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
         // the title records one frame while the GPU draws the one before it: a GPU bound frame rate then paces the
         // game like a frame rate cap, and the frame times the game measures match the frames shown
         auto t = PerfClock::now();
+        // the work the CPU did, the render thread's too as Present waits for it; not the wait for the GPU, nor the cap
+        uint32_t cap = app::Get().fps_cap;
+        if (g_frame_begin == PerfClock::time_point{}) gpu::FrameThread();
+        else gpu::FrameWork(std::chrono::nanoseconds(t - g_frame_begin).count(), 1000000000 / (cap > app::kFpsCapRefresh ? cap : 60));
         if (g_backend_presents) gpu::WaitGpuFrame(g_backend_presents - 1);
         gpu_wait_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(PerfClock::now() - t).count());
         g_backend_presents++;
     }
     auto paced = PerfClock::now();
     app::PaceFrame();
+    g_frame_begin = PerfClock::now();
     if (diag::Perf())
         LogPerf(gpu_wait_ns,
                 uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(PerfClock::now() - paced).count()));
@@ -1328,24 +1336,6 @@ uint32_t g_select_handle = 0;
 // the render thread tells shaders apart by pointer: one object per inputs and program, kept alive
 std::map<std::pair<uint64_t, uint64_t>, std::shared_ptr<gpu::VertexShader>> g_selected;
 
-uint64_t Fnv(const void* p, size_t n, uint64_t h = 0xCBF29CE484222325ull) {
-    const uint8_t* b = static_cast<const uint8_t*>(p);
-    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001B3ull;
-    return h;
-}
-
-// bytes of a D3DVSDT element: the kind in the low nibble, the count in the high
-uint32_t ElementBytes(uint32_t t) {
-    uint32_t kind = t & 15, count = (t >> 4) & 15;
-    switch (kind) {
-        case 0: return 4;                  // D3DCOLOR
-        case 1: case 5: return 2 * count;  // shorts
-        case 4: return count;              // bytes
-        case 6: return 4;                  // packed 11:11:10
-        default: return 4 * count;         // floats
-    }
-}
-
 void LoadProgram(uint32_t ins, uint32_t count, uint32_t address) {
     for (uint32_t i = 0; i < count && address + i < kProgramSlots; i++)
         for (uint32_t d = 0; d < 4; d++) g_program_slots[address + i][d] = R32(ins + (i * 4 + d) * 4);
@@ -1359,7 +1349,7 @@ std::shared_ptr<gpu::VertexShader> DirectInputs(uint32_t handle) {
         uint32_t stream = R32(f + r * 16), offset = R32(f + r * 16 + 4), type = R32(f + r * 16 + 8);
         if (type == 0x02 || stream >= 16) continue;  // D3DVSDT_NONE
         vs->inputs[r] = {int(stream), offset, type};
-        vs->stream_stride[stream] = std::max(vs->stream_stride[stream], offset + ElementBytes(type));
+        vs->stream_stride[stream] = std::max(vs->stream_stride[stream], offset + gpu::TypeBytes(type));
     }
     return vs;
 }
@@ -1397,20 +1387,21 @@ HLE_STDCALL(D3DDevice_SelectVertexShader, 2) {
         g_select_handle = h | 1;
     }
     if (!g_select_inputs || address >= kProgramSlots) return 0;
-    std::vector<uint32_t> prog;
+    static std::vector<uint32_t> prog;  // under g_lock; selected many times a frame, its room is kept
+    prog.clear();
     for (uint32_t s = address; s < kProgramSlots; s++) {
         prog.insert(prog.end(), g_program_slots[s].begin(), g_program_slots[s].end());
         if (g_program_slots[s][3] & 1) break;  // the last instruction
     }
     const gpu::VertexShader& in = *g_select_inputs;
-    uint64_t inputs = Fnv(in.inputs.data(), sizeof(in.inputs), Fnv(in.stream_stride.data(), sizeof(in.stream_stride)));
-    auto& vs = g_selected[{inputs, Fnv(prog.data(), prog.size() * 4)}];
+    uint64_t inputs = gpu::Hash(in.inputs.data(), sizeof(in.inputs), gpu::Hash(in.stream_stride.data(), sizeof(in.stream_stride)));
+    auto& vs = g_selected[{inputs, gpu::Hash(prog.data(), prog.size() * 4)}];
     if (!vs) {
         vs = std::make_shared<gpu::VertexShader>();
         vs->handle = g_select_handle;
         vs->inputs = in.inputs;
         vs->stream_stride = in.stream_stride;
-        vs->program = std::move(prog);
+        vs->program = prog;
         vs->program_type = 0x2078;  // a vertex program
         LOG_FIRST(64, "d3d: selected vertex program at %u, %zu instructions, handle %08X", address,
                   vs->program.size() / 4, g_select_handle);
@@ -1518,6 +1509,190 @@ HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
 
 // drawing
 
+#ifdef XBE_GLASS_DIAGNOSTIC
+namespace {
+bool GlassRange(uint32_t p, uint32_t n) {
+    return p && n && p <= UINT32_MAX - (n - 1) && mem::IsCommitted(p) && mem::IsCommitted(p + n - 1);
+}
+
+// Capture the game's window mesh groups without changing their render state.
+void TraceGlassDraw(const X86Context& ctx) {
+    static bool announced = false;
+    if (!announced) {
+        LOGR("glassdiag enabled: Carbon indexed window draws (direct path only)");
+        announced = true;
+    }
+    if (!GlassRange(ctx.esp, 4) || R32(ctx.esp) != 0x110C83 || !GlassRange(0x45C5F8, 4)) return;
+    uint32_t q = R32(0x45C5F8);
+    if (!GlassRange(q, 0x38)) return;
+    uint32_t solid = R32(q + 8), group = R32(q + 0x0C);
+    if (!GlassRange(solid, 0x40) || !GlassRange(group, 0x41)) return;
+    uint32_t table = R32(solid + 0x2C), materials = R32(solid + 0x3C);
+    uint32_t hashes[4] = {};
+    bool window = false;
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t idx = G<uint8_t>(group + 0x24 + i);
+        uint32_t entry = table + idx * 8;
+        if (table && idx != 0xFF && entry >= table && GlassRange(entry, 8)) hashes[i] = R32(entry);
+        window |= hashes[i] == 0x7B220DDF || hashes[i] == 0x1B049702 || hashes[i] == 0xD195BE56;
+    }
+    if (!window) return;
+    uint32_t mi = G<uint8_t>(group + 0x40), me = materials + mi * 8;
+    uint32_t mh = materials && mi != 0xFF && me >= materials && GlassRange(me, 8) ? R32(me) : 0;
+    uint32_t effect = R32(q + 0x1C), current = GlassRange(0x3FC624, 4) ? R32(0x3FC624) : 0;
+    uint64_t key = 14695981039346656037ull;
+    auto mix = [&](uint32_t v) { key = (key ^ v) * 1099511628211ull; };
+    mix(R32(solid + 0x10)); mix(R32(group + 0x28)); mix(mh); mix(effect); mix(current);
+    for (uint32_t h : hashes) mix(h);
+    if (g_state.vs) { mix(uint32_t(g_state.vs->hash)); mix(uint32_t(g_state.vs->hash >> 32)); }
+    mix(g_state.rs[gpu::kRsSpecularEnable]); mix(g_state.rs[gpu::kRsPsTextureModes]);
+    for (int i = 0; i < 8; ++i) {
+        mix(g_state.simple[(gpu::kMPsRgbInputs + i * 4) >> 2]);
+        mix(g_state.simple[(gpu::kMPsAlphaInputs + i * 4) >> 2]);
+        mix(g_state.simple[(gpu::kMPsRgbOutputs + i * 4) >> 2]);
+        mix(g_state.simple[(gpu::kMPsAlphaOutputs + i * 4) >> 2]);
+        mix(g_state.simple[(gpu::kMPsConstant0 + i * 4) >> 2]);
+        mix(g_state.simple[(gpu::kMPsConstant1 + i * 4) >> 2]);
+    }
+    static std::array<uint64_t, 128> seen = {};
+    static size_t used = 0;
+    for (size_t i = 0; i < used; ++i) if (seen[i] == key) return;
+    if (used == seen.size()) return;
+    seen[used++] = key;
+    LOGR("glassdiag %016llX solid=%08X material=%08X effect=%u active=%u flags=%08X texhash=%08X,%08X,%08X,%08X",
+         (unsigned long long)key, R32(solid + 0x10), mh, effect, current, R32(group + 0x28),
+         hashes[0], hashes[1], hashes[2], hashes[3]);
+    LOGR("glassdiag %016llX vs=%08X vshash=%016llX ps=%08X textures=%08X,%08X,%08X,%08X spec=%u fog=%u blend=%u src=%X dst=%X op=%X depth=%u",
+         (unsigned long long)key, g_state.vs_handle, (unsigned long long)(g_state.vs ? g_state.vs->hash : 0),
+         g_state.ps ? g_state.ps->handle : 0, g_state.textures[0], g_state.textures[1], g_state.textures[2],
+         g_state.textures[3], g_state.rs[gpu::kRsSpecularEnable], g_state.rs[gpu::kRsFogEnable],
+         g_state.simple[gpu::kMBlendEnable >> 2], g_state.simple[gpu::kMSrcBlend >> 2],
+         g_state.simple[gpu::kMDestBlend >> 2], g_state.simple[gpu::kMBlendOp >> 2], g_state.rs[gpu::kRsZEnable]);
+    for (int i = 0; i < 4; ++i) {
+        uint32_t tex = g_state.textures[i];
+        LOGR("glassdiag %016llX t%d format=%08X size=%08X addr=%u,%u,%u filter=%u,%u,%u border=%08X",
+             (unsigned long long)key, i, GlassRange(tex, 20) ? R32(tex + 12) : 0,
+             GlassRange(tex, 20) ? R32(tex + 16) : 0, g_state.tss[i][gpu::kTssAddressU],
+             g_state.tss[i][gpu::kTssAddressV], g_state.tss[i][gpu::kTssAddressW],
+             g_state.tss[i][gpu::kTssMinFilter], g_state.tss[i][gpu::kTssMagFilter],
+             g_state.tss[i][gpu::kTssMipFilter], g_state.tss[i][gpu::kTssBorderColor]);
+    }
+    LOGR("glassdiag %016llX modes=%08X count=%08X final=%08X,%08X constants=%08X,%08X",
+         (unsigned long long)key, g_state.rs[gpu::kRsPsTextureModes],
+         g_state.simple[gpu::kMPsCombinerCount >> 2], g_state.simple[gpu::kMPsFinalAbcd >> 2],
+         g_state.simple[gpu::kMPsFinalEfgh >> 2], g_state.simple[gpu::kMPsFinalConstant0 >> 2],
+         g_state.simple[gpu::kMPsFinalConstant1 >> 2]);
+    for (unsigned i = 0; i < 8; ++i)
+        LOGR("glassdiag %016llX combiner%u rgb=%08X/%08X alpha=%08X/%08X c=%08X,%08X",
+             (unsigned long long)key, i, g_state.simple[(gpu::kMPsRgbInputs + i * 4) >> 2],
+             g_state.simple[(gpu::kMPsRgbOutputs + i * 4) >> 2],
+             g_state.simple[(gpu::kMPsAlphaInputs + i * 4) >> 2],
+             g_state.simple[(gpu::kMPsAlphaOutputs + i * 4) >> 2],
+             g_state.simple[(gpu::kMPsConstant0 + i * 4) >> 2],
+             g_state.simple[(gpu::kMPsConstant1 + i * 4) >> 2]);
+    for (int c = 123; c <= 138; ++c)
+        LOGR("glassdiag %016llX c%d=%.6g,%.6g,%.6g,%.6g", (unsigned long long)key, c - 96,
+             g_state.vsc[c][0], g_state.vsc[c][1], g_state.vsc[c][2], g_state.vsc[c][3]);
+    uint32_t material = R32(q + 0x34);
+    if (material && material <= UINT32_MAX - 0xB7 && GlassRange(material + 0x64, 0x54))
+        for (unsigned i = 0; i < 0x54; i += 4)
+            LOGR("glassdiag %016llX material+%02X=%08X", (unsigned long long)key, 0x64 + i, R32(material + 0x64 + i));
+}
+}  // namespace
+#endif
+
+#ifdef XBE_RIM_HIGHLIGHT
+namespace {
+bool IsRimPaintDraw(const X86Context& ctx) {
+    auto range = [](uint32_t p, uint32_t n) {
+        return p && n && p <= UINT32_MAX - (n - 1) && mem::IsCommitted(p) && mem::IsCommitted(p + n - 1);
+    };
+    if (!range(ctx.esp, 4) || R32(ctx.esp) != 0x110C83 || !range(0x45C5F8, 4)) return false;
+    uint32_t q = R32(0x45C5F8);
+    if (!range(q, 0x38)) return false;
+    uint32_t solid = R32(q + 8), group = R32(q + 0x0C);
+    if (!range(solid, 0x40) || !range(group, 0x41)) return false;
+    uint32_t materials = R32(solid + 0x3C), index = G<uint8_t>(group + 0x40);
+    uint32_t entry = materials + index * 8;
+    return materials && index != 0xFF && entry >= materials && range(entry, 8) && R32(entry) == 0x22719FA9;
+}
+}  // namespace
+#endif
+
+#ifdef XBE_RIM_DIAGNOSTIC
+namespace {
+bool RimRange(uint32_t p, uint32_t n) {
+    return p && n && p <= UINT32_MAX - (n - 1) && mem::IsCommitted(p) && mem::IsCommitted(p + n - 1);
+}
+
+// Sample the car render queue on both its indexed and inline push-buffer paths.
+void TraceRimDraw(const X86Context& ctx, bool pushed) {
+    if (!RimRange(ctx.esp, 4) || R32(ctx.esp) != (pushed ? 0x110D27u : 0x110C83u)) return;
+    uint32_t frame = g_presents.load();
+    if (frame < 300 || frame % 300) return;
+    uint32_t q = RimRange(0x45C5F8, 4) ? R32(0x45C5F8) : 0;
+    if (!RimRange(q, 0x38)) return;
+    uint32_t effect = R32(q + 0x1C);
+    if (effect < 6 || effect > 9) return;
+    uint32_t solid = R32(q + 8), group = R32(q + 0x0C), material = R32(q + 0x34);
+    if (!RimRange(solid, 0x40) || !RimRange(group, 0x41)) return;
+    uint32_t table = R32(solid + 0x2C), materials = R32(solid + 0x3C);
+    uint32_t hashes[4] = {};
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t idx = G<uint8_t>(group + 0x24 + i), entry = table + idx * 8;
+        if (table && idx != 0xFF && entry >= table && RimRange(entry, 8)) hashes[i] = R32(entry);
+    }
+    uint32_t mi = G<uint8_t>(group + 0x40), me = materials + mi * 8;
+    uint32_t mh = materials && mi != 0xFF && me >= materials && RimRange(me, 8) ? R32(me) : 0;
+    uint64_t key = 14695981039346656037ull;
+    auto mix = [&](uint32_t v) { key = (key ^ v) * 1099511628211ull; };
+    mix(pushed); mix(R32(solid + 0x10)); mix(mh); mix(effect); mix(R32(group + 0x28));
+    for (uint32_t h : hashes) mix(h);
+    for (unsigned i = 0; i < 8; ++i) {
+        mix(g_state.simple[(gpu::kMPsConstant0 + i * 4) >> 2]);
+        mix(g_state.simple[(gpu::kMPsConstant1 + i * 4) >> 2]);
+    }
+    if (g_state.vs) { mix(uint32_t(g_state.vs->hash)); mix(uint32_t(g_state.vs->hash >> 32)); }
+    for (int c = 123; c <= 138; ++c)
+        for (float v : g_state.vsc[c]) {
+            uint32_t bits;
+            std::memcpy(&bits, &v, sizeof(bits));
+            mix(bits);
+        }
+    if (material && material <= UINT32_MAX - 0xB7 && RimRange(material + 0x64, 0x54))
+        for (unsigned i = 0; i < 0x54; i += 4) mix(R32(material + 0x64 + i));
+    static uint32_t last_frame = UINT32_MAX;
+    static std::array<uint64_t, 128> seen = {};
+    static size_t used = 0;
+    if (frame != last_frame) { last_frame = frame; used = 0; }
+    for (size_t i = 0; i < used; ++i) if (seen[i] == key) return;
+    if (used == seen.size()) return;
+    seen[used++] = key;
+    LOGR("rimdiag frame=%u key=%016llX path=%s solid=%08X material=%08X effect=%u flags=%08X texhash=%08X,%08X,%08X,%08X",
+         frame, (unsigned long long)key, pushed ? "push" : "indexed", R32(solid + 0x10), mh, effect,
+         R32(group + 0x28), hashes[0], hashes[1], hashes[2], hashes[3]);
+    LOGR("rimdiag frame=%u key=%016llX vs=%08X vshash=%016llX textures=%08X,%08X,%08X,%08X modes=%08X count=%08X final=%08X,%08X",
+         frame, (unsigned long long)key, g_state.vs_handle, (unsigned long long)(g_state.vs ? g_state.vs->hash : 0),
+         g_state.textures[0], g_state.textures[1], g_state.textures[2], g_state.textures[3],
+         g_state.rs[gpu::kRsPsTextureModes], g_state.simple[gpu::kMPsCombinerCount >> 2],
+         g_state.simple[gpu::kMPsFinalAbcd >> 2], g_state.simple[gpu::kMPsFinalEfgh >> 2]);
+    for (unsigned i = 0; i < 8; ++i)
+        LOGR("rimdiag frame=%u key=%016llX combiner%u rgb=%08X/%08X alpha=%08X/%08X c=%08X,%08X",
+             frame, (unsigned long long)key, i, g_state.simple[(gpu::kMPsRgbInputs + i * 4) >> 2],
+             g_state.simple[(gpu::kMPsRgbOutputs + i * 4) >> 2], g_state.simple[(gpu::kMPsAlphaInputs + i * 4) >> 2],
+             g_state.simple[(gpu::kMPsAlphaOutputs + i * 4) >> 2],
+             g_state.simple[(gpu::kMPsConstant0 + i * 4) >> 2], g_state.simple[(gpu::kMPsConstant1 + i * 4) >> 2]);
+    for (int c = 123; c <= 138; ++c)
+        LOGR("rimdiag frame=%u key=%016llX c%d=%.6g,%.6g,%.6g,%.6g", frame, (unsigned long long)key, c - 96,
+             g_state.vsc[c][0], g_state.vsc[c][1], g_state.vsc[c][2], g_state.vsc[c][3]);
+    if (material && material <= UINT32_MAX - 0xB7 && RimRange(material + 0x64, 0x54))
+        for (unsigned i = 0; i < 0x54; i += 4)
+            LOGR("rimdiag frame=%u key=%016llX material+%02X=%08X", frame, (unsigned long long)key,
+                 0x64 + i, R32(material + 0x64 + i));
+}
+}  // namespace
+#endif
+
 HLE_STDCALL(D3DDevice_DrawVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     SyncDeferred();
@@ -1551,8 +1726,43 @@ HLE_STDCALL(D3DDevice_DrawVertices, 3) {
 HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     SyncDeferred();
+#ifdef XBE_GLASS_DIAGNOSTIC
+    TraceGlassDraw(ctx);
+#endif
+#ifdef XBE_RIM_DIAGNOSTIC
+    TraceRimDraw(ctx, false);
+#endif
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
     CountTarget(false, a[1]);
+#ifdef XBE_RIM_HIGHLIGHT
+    auto& abcd = g_state.simple[gpu::kMPsFinalAbcd >> 2];
+    auto& efgh = g_state.simple[gpu::kMPsFinalEfgh >> 2];
+    auto& tint = g_state.simple[gpu::kMPsFinalConstant1 >> 2];
+    if (g_backend && g_state.ps && g_state.vs && g_state.vs->hash == 0x52FF52824639C293ull &&
+        abcd == 0x13010C00 && efgh == 0x20201C00 && IsRimPaintDraw(ctx)) {
+        const auto& rgb = g_state.vsc[96 + 27];
+        auto byte = [](float f) { return uint32_t(std::lround(std::clamp(f, 0.0f, 1.0f) * 255.0f)); };
+        uint32_t r = byte(rgb[0]), g = byte(rgb[1]), b = byte(rgb[2]);
+        // White is an identity tint; keep dark neutral swatches instead of bypassing them.
+        if (r != 255 || g != 255 || b != 255) {
+            uint32_t saved_tint = tint;
+            tint = 0xFF000000 | (r << 16) | (g << 8) | b;
+            abcd = 0x13010F00;  // preserve fog; replace the scene input r0 with EF
+            efgh = 0x0C021C00;  // E=r0.rgb, F=final constant 1; leave alpha untouched
+            g_backend->Draw(g_state, a[0], 0, a[1], indices);
+            efgh = 0x20201C00;
+            abcd = 0x13010C00;
+            tint = saved_tint;
+            static bool reported_dark = false, reported_color = false;
+            bool& reported = r == g && g == b ? reported_dark : reported_color;
+            if (!reported) {
+                LOGR("rim tint trial: applying %02X%02X%02X to shaded spokes", r, g, b);
+                reported = true;
+            }
+            return 0;
+        }
+    }
+#endif
     if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);
     return 0;
 }
@@ -2425,6 +2635,9 @@ HLE_STDCALL(D3DDevice_EndPush, 1) {
                 vertices.clear();
             } else if (prim) {
                 DrawPushedPrimitive(prim, vertices);
+#ifdef XBE_RIM_DIAGNOSTIC
+                TraceRimDraw(ctx, true);
+#endif
                 prim = 0;
             }
         }

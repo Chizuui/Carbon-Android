@@ -96,18 +96,6 @@ std::string Digits(uint32_t v, uint32_t base) {
 
 // memory
 
-// DbgPrint(format, ...): cdecl, the caller pops; the format goes to the log as it is, without its arguments
-KERNEL_EXPORT(8, DbgPrint, 0) {
-    std::string s;
-    for (uint32_t p = a[0]; p && s.size() < 256; p++) {
-        char c = *static_cast<const char*>(HostPtr(p));
-        if (!c) break;
-        if (c != '\n' && c != '\r') s += c;
-    }
-    LOG_FIRST(64, "DbgPrint: %s", s.c_str());
-    return 0;
-}
-
 KERNEL_EXPORT(320, RtlZeroMemory, 2) {
     std::memset(HostPtr(a[0]), 0, a[1]);
     return 0;

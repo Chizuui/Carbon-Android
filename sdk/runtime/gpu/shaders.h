@@ -33,6 +33,9 @@ struct PixelKey {
     uint32_t flat = 0, two_sided = 0;
     uint32_t proj = 0;       // fixed function: bit per stage sampled at coordinates divided by w
     uint32_t quad = 0;       // a screen quad: QuadHlsl
+    // the alpha test, 1 + D3DCMP's order (1 never to 7 greater or equal), 0 when it passes everything. In the key, not a
+    // constant: a discard anywhere in a shader costs a tiler its hidden surface removal, for every draw made with it
+    uint32_t alpha_test = 0;
     bool operator==(const PixelKey& o) const;
 };
 
@@ -83,7 +86,7 @@ struct DrawConstants {
     float surf[4];      // target width, height, 1 / depth scale, 0
     float fog[4];       // start, end, density, mode
     float fog_color[4];
-    float misc[4];      // alpha ref, alpha func, shadow func, specular
+    float misc[4];      // alpha ref, alpha func (PixelKey::alpha_test decides), shadow func, specular
     float pc[18][4];    // combiner c0 c1 per stage, then final c0 c1
     float tfactor[4];
     float texsize[4][4];  // width, height, then a uv shift only renderer copies from before rtshift set

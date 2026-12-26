@@ -288,6 +288,10 @@ uint32_t OpenOnDisc(const Disc::Entry* e, const std::string& name, uint32_t hand
         IoStatus(iosb, kAccessDenied, 0);
         return kAccessDenied;
     }
+    if (!e->dir && (options & 1)) {
+        IoStatus(iosb, kNotADirectory, 0);
+        return kNotADirectory;
+    }
     if (e->dir && !(options & 1) && (options & 0x40)) {  // options 1 FILE_DIRECTORY_FILE, 0x40 FILE_NON_DIRECTORY_FILE
         IoStatus(iosb, kFileIsADirectory, 0);
         return kFileIsADirectory;
@@ -321,16 +325,14 @@ bool ReadGameFile(const std::string& xbox_path, std::vector<uint8_t>& out) {
 
 // exports
 
-KERNEL_EXPORT(190, NtCreateFile, 9) {
-    uint32_t handle_out = a[0], access = a[1], attrs = a[2], iosb = a[3], disposition = a[7], options = a[8];
-    (void)access;
+static uint32_t Open(uint32_t handle_out, uint32_t attrs, uint32_t iosb, uint32_t disposition, uint32_t options) {
     uint32_t root;
     std::string name = ObjectName(attrs, &root);
     Target t = Resolve(name, root);
     if (t.disc) return OpenOnDisc(t.entry, name, handle_out, iosb, disposition, options);
     const std::string& host = t.host;
     if (host.empty()) {
-        LOGW("NtCreateFile: no mapping for %s", name.c_str());
+        LOGW("files: no mapping for %s", name.c_str());
         IoStatus(iosb, kObjectPathNotFound, 0);
         return kObjectPathNotFound;
     }
@@ -351,6 +353,10 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
             IoStatus(iosb, kObjectNameCollision, 4);
             return kObjectNameCollision;
         }
+        if (exists && !is_dir) {
+            IoStatus(iosb, kNotADirectory, 0);
+            return kNotADirectory;
+        }
         if (!want_dir && (options & 0x40)) {
             IoStatus(iosb, kFileIsADirectory, 0);
             return kFileIsADirectory;
@@ -359,6 +365,7 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
         f->host = host;
         f->xbox = Normalize(name);
         f->dir = true;
+        f->delete_on_close = options & 0x1000;  // FILE_DELETE_ON_CLOSE
         W32(handle_out, NewHandle(f));
         IoStatus(iosb, kSuccess, info);
         return kSuccess;
@@ -409,7 +416,7 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     FILE* fp = std::fopen(host.c_str(), mode);
     if (!fp && std::string(mode) == "r+b") fp = std::fopen(host.c_str(), "rb");  // read only media
     if (!fp) {
-        LOGW("NtCreateFile: cannot open %s", host.c_str());
+        LOGW("files: cannot open %s", host.c_str());
         IoStatus(iosb, kAccessDenied, 0);
         return kAccessDenied;
     }
@@ -424,34 +431,10 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     return kSuccess;
 }
 
-KERNEL_EXPORT(202, NtOpenFile, 6) {
-    // same as create with FILE_OPEN
-    uint32_t handle_out = a[0], attrs = a[2], iosb = a[3], options = a[5];
-    uint32_t root;
-    std::string name = ObjectName(attrs, &root);
-    Target t = Resolve(name, root);
-    if (t.disc) return OpenOnDisc(t.entry, name, handle_out, iosb, 1, options);
-    const std::string& host = t.host;
-    std::error_code ec;
-    if (host.empty() || !fs::exists(host, ec)) {
-        LOG_FIRST(200, "missing %s", name.c_str());
-        IoStatus(iosb, kObjectNameNotFound, 5);
-        return host.empty() ? kObjectPathNotFound : kObjectNameNotFound;
-    }
-    auto f = std::make_shared<File>();
-    f->host = host;
-    f->xbox = Normalize(name);
-    f->dir = fs::is_directory(host, ec);
-    if (!f->dir) {
-        f->fp = std::fopen(host.c_str(), "r+b");
-        if (!f->fp) f->fp = std::fopen(host.c_str(), "rb");
-        if (!f->fp) return kAccessDenied;
-    }
-    (void)options;
-    W32(handle_out, NewHandle(f));
-    IoStatus(iosb, kSuccess, 1);
-    return kSuccess;
-}
+// handle, access, attributes, status block, allocation size, file attributes, share, disposition, options
+KERNEL_EXPORT(190, NtCreateFile, 9) { return Open(a[0], a[2], a[3], a[7], a[8]); }
+// handle, access, attributes, status block, share, options: FILE_OPEN
+KERNEL_EXPORT(202, NtOpenFile, 6) { return Open(a[0], a[2], a[3], 1, a[5]); }
 
 // I/O completes before the call returns: the status block is written, then the file object, the event and the
 // APC are signalled (GetOverlappedResult without an event waits on the file handle)
@@ -487,6 +470,9 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
         n += uint32_t(done);
         if (done < chunk) break;
     }
+    // out of stdio's buffer now: Android kills a process without a word, and a save another handle reads or sizes up
+    // must be whole
+    if (write && std::fflush(f->fp)) n = 0;
     f->pos = pos + n;
     if (write && n < len) return Finish(*f, 0xC000007F, n, event, apc, apc_ctx, iosb);  // disk full
     if (!write && len && !n) return Finish(*f, kEndOfFile, 0, event, apc, apc_ctx, iosb);
@@ -571,6 +557,7 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
             std::string target = ReadAnsiString(in + 8);
             std::string host = ResolvePath(target, root);
             if (host.empty()) return kObjectPathNotFound;
+            if (!G<uint8_t>(in) && host != f->host.string() && fs::exists(host, ec)) return kObjectNameCollision;
             if (f->fp) std::fflush(f->fp);
             fs::rename(f->host, host, ec);
             if (ec) return kAccessDenied;
@@ -660,10 +647,11 @@ KERNEL_EXPORT(207, NtQueryDirectoryFile, 10) {
         IoStatus(iosb, kNoMoreFiles, 0);
         return f->next == 0 ? kNoSuchFile : kNoMoreFiles;
     }
-    size_t i = f->next++;
+    size_t i = f->next;
     std::string fname = f->entry ? f->disc_entries[i]->name : f->entries[i].path().filename().string();
     uint32_t need = 0x40 + uint32_t(fname.size());
     if (len < need) return kBufferTooSmall;
+    f->next++;  // an entry that did not fit is given again
     std::memset(HostPtr(out), 0, need);
     // times, sizes and attributes sit at the same place
     if (f->entry) FillNetworkInfo(out + 8, *f->disc_entries[i]);

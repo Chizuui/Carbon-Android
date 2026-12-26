@@ -158,8 +158,10 @@ void ListIndices(uint32_t prim, uint32_t count, F local, std::vector<uint32_t>& 
     }
 }
 
+}  // namespace
+
 uint32_t TypeBytes(uint32_t t) {
-    if (t == kTypeFloat2H) return 12;
+    if (t == kTypeFloat2H) return 12;  // its count nibble is 7, but it is x y w
     uint32_t kind = t & 15;
     uint32_t n = (t >> 4) & 15;
     switch (kind) {
@@ -170,6 +172,8 @@ uint32_t TypeBytes(uint32_t t) {
         default: return 4 * n;
     }
 }
+
+namespace {
 
 constexpr uint32_t kResData = 4;
 

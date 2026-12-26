@@ -121,10 +121,13 @@ elseif(XBE_PGO_MODE STREQUAL "use")
         message(FATAL_ERROR "XBE_PGO_MODE=use requires existing XBE_PGO_PROFILE")
     endif()
     target_compile_options(main PRIVATE -fno-strict-aliasing -fsigned-char -ffunction-sections -fdata-sections -flto=thin
-                           -fprofile-use=${XBE_PGO_PROFILE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+                           -fprofile-use=${XBE_PGO_PROFILE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
+                           -fsplit-machine-functions)
 else()
     target_compile_options(main PRIVATE -fno-strict-aliasing -fsigned-char -ffunction-sections -fdata-sections -flto=thin)
 endif()
+# the recompiled functions' stack is the guest's own: the canaries guarded nothing of the title's
+target_compile_options(main PRIVATE -fno-stack-protector)
 set(HOST_SOURCES ${RUNTIME_SOURCES} ${GAME_HOST_SOURCES} ${ANDROID_SOURCES})
 set_source_files_properties(${HOST_SOURCES} PROPERTIES COMPILE_OPTIONS "-include;${NATIVE}/compat/crt.h")
 set_source_files_properties(${GEN_SOURCES} PROPERTIES
@@ -139,6 +142,18 @@ option(XBE_VERBOSE_LOG "log info lines in a release build" OFF)
 if(XBE_VERBOSE_LOG)
     target_compile_definitions(main PRIVATE XBE_VERBOSE_LOG)
 endif()
+option(XBE_GLASS_DIAGNOSTIC "log Carbon window material draws" OFF)
+if(XBE_GLASS_DIAGNOSTIC AND XBE_GAME_DIR STREQUAL "carbon")
+    target_compile_definitions(main PRIVATE XBE_GLASS_DIAGNOSTIC)
+endif()
+option(XBE_RIM_DIAGNOSTIC "log Carbon car material draws" OFF)
+if(XBE_RIM_DIAGNOSTIC AND XBE_GAME_DIR STREQUAL "carbon")
+    set_property(SOURCE ${GAME}/d3d/d3d8.cpp APPEND PROPERTY COMPILE_DEFINITIONS XBE_RIM_DIAGNOSTIC)
+endif()
+option(XBE_RIM_HIGHLIGHT "test Carbon wheel paint tint on the shaded rim" OFF)
+if(XBE_RIM_HIGHLIGHT AND XBE_GAME_DIR STREQUAL "carbon")
+    set_property(SOURCE ${GAME}/d3d/d3d8.cpp APPEND PROPERTY COMPILE_DEFINITIONS XBE_RIM_HIGHLIGHT)
+endif()
 # the game's folder, name, settings file and log prefix (app/build.gradle's -Pgame); without them Most Wanted's
 if(XBE_SHARED_DIR)
     target_compile_definitions(main PRIVATE XBE_SHARED_DIR="${XBE_SHARED_DIR}" XBE_GAME_LABEL="${XBE_GAME_LABEL}"
@@ -150,7 +165,7 @@ if(XBE_PGO_MODE STREQUAL "generate")
 elseif(XBE_PGO_MODE STREQUAL "use")
     target_link_options(main PRIVATE -Wl,-z,max-page-size=16384 -Wl,--gc-sections -flto=thin -Wl,--icf=safe
                         -Wl,--thinlto-cache-dir=${CMAKE_CURRENT_BINARY_DIR}/thinlto-cache
-                        -fprofile-use=${XBE_PGO_PROFILE})
+                        -fprofile-use=${XBE_PGO_PROFILE} -fsplit-machine-functions)
 else()
     target_link_options(main PRIVATE -Wl,-z,max-page-size=16384 -Wl,--gc-sections -flto=thin -Wl,--icf=safe
                         -Wl,--thinlto-cache-dir=${CMAKE_CURRENT_BINARY_DIR}/thinlto-cache)

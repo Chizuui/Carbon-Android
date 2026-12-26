@@ -1199,6 +1199,12 @@ void DrawRows(int page) {
         if (!in_card) {
             CardBegin(kPages[page]);
             in_card = true;
+            if (page == kCheatsPage && std::wcscmp(kGame.short_title, L"Carbon") == 0) {
+                ImGui::PushStyleColor(ImGuiCol_Text, kHeading);
+                ImGui::TextWrapped("%s", Ui("WARNING: Activating NO POLICE or FREEZE OPPONENTS at the start of a race may make the road disappear. Turn them off to restore it.", false).c_str());
+                ImGui::PopStyleColor();
+                ImGui::Spacing();
+            }
         }
         if (r.kind == Kind::Value) ValueRow(r);
         else if (r.kind == Kind::Link) LinkRow(r);

@@ -13,6 +13,7 @@
 #endif
 #include <windows.h>
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -71,8 +72,15 @@ uint32_t Disc::ReadAt(uint64_t at, void* out, uint32_t len) const {
     if (!GetOverlappedResult(HANDLE(file_), &o, &got, TRUE)) return 0;
     return got;
 #else
-    ssize_t got = pread(int(file_), out, len, off_t(at));
-    return got > 0 ? uint32_t(got) : 0;
+    // a signal or a FUSE mounted SD card can cut a read short, which the title would take for the end of the file
+    uint32_t done = 0;
+    while (done < len) {
+        ssize_t got = pread(int(file_), static_cast<uint8_t*>(out) + done, len - done, off_t(at + done));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        done += uint32_t(got);
+    }
+    return done;
 #endif
 }
 

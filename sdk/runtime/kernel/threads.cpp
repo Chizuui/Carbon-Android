@@ -11,6 +11,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sys/resource.h>
 #endif
 
 namespace kernel {
@@ -74,7 +75,13 @@ void Unregister(Thread* t) {
                     g_threads.end());
 }
 
-void MarkExited(Thread& t, uint32_t code) {
+// the stack and the KPCR go back to their ranges, on the thread itself once no guest code runs on it; the ETHREAD
+// stays, handles and joins still read it
+void Exited(Thread& t, uint32_t code) {
+    Unregister(&t);
+    t.ctx = nullptr;
+    mem::FreeStack(t.stack_top);
+    mem::FreeSystem(t.kpcr);
     t.exit_code = code;
     std::lock_guard<std::mutex> lock(DispatchLock());
     SetSignal(t, 1);
@@ -92,6 +99,8 @@ void NameHostThread(const char* name) {
     if (set) set(GetCurrentThread(), w);
 #else
     pthread_setname_np(pthread_self(), name);
+    // Linux hands a thread its maker's: the title's own thread is raised over the ones it makes (native/hints.cpp)
+    setpriority(PRIO_PROCESS, 0, 0);
 #endif
 }
 
@@ -177,8 +186,7 @@ void StartThread(ThreadRef t) {
         else
             code = CallGuest(ctx, si.start_routine, {si.start_context});
         LOGI("thread %X returned %08X", t->id, code);
-        MarkExited(*t, code);
-        Unregister(t.get());
+        Exited(*t, code);
         t_current.reset();
     });
 }
@@ -203,8 +211,7 @@ void ExitThread(uint32_t code) {
     Thread* t = Current();
     if (t) {
         LOGI("thread %X exits with %08X", t->id, code);
-        MarkExited(*t, code);
-        Unregister(t);
+        Exited(*t, code);
     }
     t_current.reset();
 #ifdef _WIN32
@@ -234,8 +241,13 @@ void SuspendPoint() {
 }
 
 void QueueApc(Thread& t, uint32_t routine, uint32_t a1, uint32_t a2, uint32_t a3) {
-    std::lock_guard<std::mutex> lock(t.apc_lock);
-    t.apcs.push_back({routine, a1, a2, a3});
+    {
+        std::lock_guard<std::mutex> lock(t.apc_lock);
+        t.apcs.push_back({routine, a1, a2, a3});
+    }
+    // a waiter looks at its APCs holding the dispatcher lock: without it here the wake falls between the look and the
+    // wait. After apc_lock, as WaitFor takes them the other way round.
+    std::lock_guard<std::mutex> lock(DispatchLock());
     SignalChanged();
 }
 

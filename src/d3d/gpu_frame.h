@@ -6,6 +6,11 @@ namespace gpu {
 // until the GPU has drawn present number n, counted from 0; any thread
 void WaitGpuFrame(uint64_t n);
 
+// native/hints.cpp: the calling thread is one of the two a frame waits for; and what the last frame's work took of the
+// time it has, from the title's thread
+void FrameThread();
+void FrameWork(int64_t work_ns, int64_t target_ns);
+
 // perf diagnostic (XBE_PERF, or a file named perf in the app's folder): the render thread's share of the frames,
 // summed until src/d3d/d3d8.cpp logs and clears them once a second
 struct PerfCounters {

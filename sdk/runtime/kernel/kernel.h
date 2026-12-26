@@ -137,8 +137,11 @@ int32_t PulseEvent(Object& o);
 int32_t ReleaseSemaphore(Object& o, int32_t count, uint32_t& status);
 int32_t ReleaseMutant(Object& o, uint32_t& status);
 int64_t Now100ns();                           // system time, 100 ns since 1601
+int64_t GuestClockNs();                       // what the title's clocks count from: it stands still while paused
+void PauseGuestClock(bool paused);
 int64_t ToDeadline(int64_t due_100ns);        // relative or absolute to a steady clock deadline in ns
-void QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2);
+bool QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2);  // false when it is queued already
+bool RemoveDpc(uint32_t dpc);                               // whether it was queued
 struct Thread;
 // apc_routine runs on apc_thread with (apc_context, due low, due high) each time the timer fires
 void SetTimer(ObjectRef timer, int64_t due, int32_t period_ms, uint32_t dpc, std::shared_ptr<Thread> apc_thread = nullptr,

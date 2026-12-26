@@ -52,6 +52,9 @@ struct Assembled {
     std::array<std::vector<uint8_t>, 16> gathered;  // raw vertices copied in draw order when the indices are sparse
 };
 
+// bytes of a D3DVSDT element: the kind in the low nibble, the count in the high
+uint32_t TypeBytes(uint32_t type);
+
 // the FVF bits translated to the register layout the XDK's declarations use
 void FvfInputs(uint32_t fvf, VertexShader& out);
 

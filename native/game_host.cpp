@@ -4,6 +4,7 @@
 #include "common/options.h"
 #include "core/log.h"
 #include "host.h"
+#include "kernel/kernel.h"
 
 namespace game {
 
@@ -13,7 +14,9 @@ void WaitWhileUnfocused() {
     LOGI("focus lost: paused");
     g_focus_paused = true;
     audio::SetPaused(true);
+    kernel::PauseGuestClock(true);
     host::WaitForeground();
+    kernel::PauseGuestClock(false);
     audio::SetPaused(false);
     g_focus_pauses++;
     g_focus_paused = false;

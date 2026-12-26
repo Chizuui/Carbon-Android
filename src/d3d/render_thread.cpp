@@ -283,10 +283,16 @@ private:
         return b;
     }
 
+    // insert, where a resize would zero the room first: this runs for every change of state
+    void Append(const void* p, size_t n) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        cur_->bytes.insert(cur_->bytes.end(), b, b + n);
+    }
+
     uint32_t Put(const void* p, size_t n) {
         size_t at = (cur_->bytes.size() + 3) & ~size_t(3);
-        cur_->bytes.resize(at + n);
-        std::memcpy(cur_->bytes.data() + at, p, n);
+        cur_->bytes.resize(at);
+        Append(p, n);
         return uint32_t(at);
     }
 
@@ -338,10 +344,8 @@ private:
         if (Same(sent, static_cast<const uint8_t*>(value), n)) return;
         std::memcpy(sent, value, n);
         uint32_t head[2] = {uint32_t(At(sent_, field)), uint32_t(n)};
-        size_t at = cur_->bytes.size();
-        cur_->bytes.resize(at + 8 + n);
-        std::memcpy(cur_->bytes.data() + at, head, 8);
-        std::memcpy(cur_->bytes.data() + at + 8, value, n);
+        Append(head, sizeof(head));
+        Append(value, n);
     }
 
     // the pieces of a range that changed, the last one shorter when the range ends inside it
@@ -364,6 +368,7 @@ private:
         std::array<uint32_t, 4> textures;
         for (size_t i = 0; i < 4; i++) textures[i] = Header(s.textures[i]);
         Delta(&sent_.textures, &textures, sizeof(textures));
+        Delta(&sent_.texture_sources, &s.textures, sizeof(s.textures));
         std::array<uint32_t, 4> palettes;
         for (size_t i = 0; i < 4; i++) palettes[i] = Header(s.palettes[i]);
         Delta(&sent_.palettes, &palettes, sizeof(palettes));
@@ -438,6 +443,7 @@ private:
 
     void Run() {
         pthread_setname_np(pthread_self(), "render");
+        FrameThread();
         for (;;) {
             Batch* b;
             {

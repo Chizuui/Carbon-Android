@@ -661,6 +661,16 @@ X86_EXTERN_FUNC(sub_0007DD00);
 X86_EXTERN_FUNC(sub_0007DD50);
 X86_EXTERN_FUNC(__imp__sub_00242FD0);
 
+// the guards below run for every car every frame: the log gets the first few of each
+#define LOGR_FEW(...)                      \
+    do {                                   \
+        static int logged = 0;             \
+        if (logged < 4) {                  \
+            LOGR(__VA_ARGS__);             \
+            logged++;                      \
+        }                                  \
+    } while (0)
+
 static uint32_t QueryFeVar(const X86Context& base_ctx, uint8_t* base, uint32_t id, uint32_t idx, uint32_t def_val) {
     X86Context sc = base_ctx;
     uint32_t out_va = sc.esp - 16u;
@@ -1023,14 +1033,14 @@ X86_EXTERN_FUNC(__imp__sub_002881C0);
 X86_FUNC(sub_002881C0) {
     uint32_t obj = ctx.ecx;
     if (!game::IsCommittedRange(obj, 0x20u)) {
-        LOGR("career: sub_002881C0 bad obj %08X", obj);
+        LOGR_FEW("career: sub_002881C0 bad obj %08X", obj);
         ctx.eax = 0;
         ctx.esp += 12;  // ret 8: return address + 2 args
         return;
     }
     uint32_t inner = kernel::R32(obj + 0x08u);
     if (!game::IsCommittedRange(inner, 0x20u)) {
-        LOGR("career: sub_002881C0 bad [obj+8] %08X (obj %08X)", inner, obj);
+        LOGR_FEW("career: sub_002881C0 bad [obj+8] %08X (obj %08X)", inner, obj);
         ctx.eax = 0;
         ctx.esp += 12;
         return;
@@ -1061,7 +1071,7 @@ X86_FUNC(sub_00288240) {
         if (!bad && p0c && !game::IsCommittedRange(p0c, 4u)) bad = true;
     }
     if (bad) {
-        LOGR("career: sub_00288240 bad car object (this %08X obj %08X)", self, obj);
+        LOGR_FEW("career: sub_00288240 bad car object (this %08X obj %08X)", self, obj);
         ctx.eax = 0;
         ctx.esp += 16;  // ret 0x0C: return address + 3 args
         return;
@@ -1082,7 +1092,7 @@ X86_FUNC(sub_0027C6A0) {
     };
     uint32_t obj = ctx.ecx;
     if (!game::IsCommittedRange(obj, 0x20u)) {
-        LOGR("career: sub_0027C6A0 bad obj %08X", obj);
+        LOGR_FEW("career: sub_0027C6A0 bad obj %08X", obj);
         ret_default();
         return;
     }
@@ -1093,20 +1103,20 @@ X86_FUNC(sub_0027C6A0) {
         return;
     }
     if (!game::IsCommittedRange(p0c + 0x10u, 4)) {
-        LOGR("career: sub_0027C6A0 bad [obj+0x0C]+0x10 (obj %08X p0c %08X)", obj, p0c);
+        LOGR_FEW("career: sub_0027C6A0 bad [obj+0x0C]+0x10 (obj %08X p0c %08X)", obj, p0c);
         ret_default();
         return;
     }
     uint32_t table = kernel::R32(p0c + 0x10u);
     uint32_t idx = kernel::R32(ctx.esp + 4);
     if (!table || !game::IsCommittedRange(table + idx * 4u, 4)) {
-        LOGR("career: sub_0027C6A0 bad table %08X idx %u (obj %08X)", table, idx, obj);
+        LOGR_FEW("career: sub_0027C6A0 bad table %08X idx %u (obj %08X)", table, idx, obj);
         ret_default();
         return;
     }
     uint32_t addr = kernel::R32(table + idx * 4u) + p18;
     if (!game::IsCommittedRange(addr, 4)) {
-        LOGR("career: sub_0027C6A0 bad stat addr %08X (obj %08X)", addr, obj);
+        LOGR_FEW("career: sub_0027C6A0 bad stat addr %08X (obj %08X)", addr, obj);
         ret_default();
         return;
     }
@@ -1274,8 +1284,9 @@ static void DumpObjects(uint32_t o, int depth, int& budget) {
     }
 }
 static void DumpOpenPackages(bool dump_objects) {
-    static uint32_t dumped[64] = {};
-    static int n = 0;
+    constexpr int kSeen = 64;
+    static uint32_t dumped[kSeen] = {};
+    static int n = 0;  // the oldest is forgotten: once full, a package not in it was logged again every frame
     if (!mem::IsCommitted(kCFEng)) return;
     uint32_t cfeng = kernel::R32(kCFEng);
     uint32_t fe = cfeng && mem::IsCommitted(cfeng) ? kernel::R32(cfeng) : 0;
@@ -1284,9 +1295,9 @@ static void DumpOpenPackages(bool dump_objects) {
          p && count < 64 && mem::IsCommitted(p + 0xC + 3); p = kernel::R32(p + 4), count++) {
         uint32_t name = kernel::R32(p + 0xC);
         bool seen = false;
-        for (int i = 0; i < n; i++) seen = seen || dumped[i] == p;
+        for (uint32_t d : dumped) seen = seen || d == p;
         if (seen) continue;
-        if (n < 64) dumped[n++] = p;
+        dumped[n++ % kSeen] = p;
         LOGR("fepkg: open %s", name && mem::IsCommitted(name) ? (const char*)kernel::HostPtr(name) : "?");
         if (dump_objects && name && mem::IsCommitted(name)) {
             int budget = 400;

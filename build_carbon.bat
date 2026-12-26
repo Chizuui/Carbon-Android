@@ -77,8 +77,8 @@ rem version: UTC date-hour, the same scheme the release workflow and the server 
 rem GoFile, PC and CI builds share one version space; the workflow passes its own through GRADLE_ARGS
 echo %GRADLE_ARGS% | findstr /C:"-PversionCode" >nul
 if %ERRORLEVEL%==0 goto :haveversion
-for /f %%i in ('powershell -NoProfile -Command "Get-Date -AsUTC -Format yyyyMMddHH"') do set "VCODE=%%i"
-for /f %%i in ('powershell -NoProfile -Command "Get-Date -AsUTC -Format yyyy.MM.dd.HH"') do set "VNAME=%%i"
+for /f %%i in ('powershell -NoProfile -Command "(Get-Date).ToUniversalTime().ToString('yyyyMMddHH')"') do set "VCODE=%%i"
+for /f %%i in ('powershell -NoProfile -Command "(Get-Date).ToUniversalTime().ToString('yyyy.MM.dd.HH')"') do set "VNAME=%%i"
 set "GRADLE_ARGS=%GRADLE_ARGS% -PversionCode=%VCODE% -PversionName=%VNAME%"
 :haveversion
 echo %GRADLE_ARGS% | findstr /C:"-Ppgo=" >nul

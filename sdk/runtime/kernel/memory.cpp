@@ -320,6 +320,8 @@ uint32_t FreeVirtual(uint32_t& base, uint32_t& size, uint32_t type) {
         size = sz;
         return 0;
     }
+    // past the reservation are another one's pages
+    if (size > start + r->size - base) return 0xC000001A;  // STATUS_UNABLE_TO_FREE_VM
     uint32_t first = base & ~(kPage - 1);
     uint32_t end = size ? (base + size + kPage - 1) & ~(kPage - 1) : start + r->size;
     Decommit(first, end - first);

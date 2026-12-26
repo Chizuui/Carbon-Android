@@ -182,9 +182,11 @@ int64_t Now100ns() {
 int64_t ToDeadline(int64_t due) {
     using namespace std::chrono;
     int64_t now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
-    if (due < 0) return now + (-due) * 100;  // negative due is relative, positive is absolute system time
-    int64_t rel = due - Now100ns();
-    return now + std::max<int64_t>(rel, 0) * 100;
+    // negative due is relative, positive is absolute system time; XAPI's INFINITE is INT64_MIN, which has no negative and
+    // whose nanoseconds do not fit: a century stands in for it
+    constexpr int64_t kFar = 100ll * 365 * 86400 * 10000000;
+    int64_t rel = due < 0 ? -std::max(due, -kFar) : std::clamp<int64_t>(due - Now100ns(), 0, kFar);
+    return now + rel * 100;
 }
 
 static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout, bool alertable) {
@@ -329,16 +331,19 @@ void RunDpcs(X86Context& ctx) {
             g_dpc_cv.wait(lock, [] { return !g_dpcs.empty(); });
             d = g_dpcs.front();
             g_dpcs.pop_front();
+            G<uint8_t>(d[0] + 2) = 0;  // Inserted
         }
         uint32_t dpc = d[0];
-        G<uint8_t>(dpc + 2) = 0;  // Inserted
         uint32_t routine = R32(dpc + 0x0C), context = R32(dpc + 0x10);  // KDPC.DeferredRoutine and DeferredContext
         if (routine) CallGuest(ctx, routine, {dpc, context, d[1], d[2]});
     }
 }
 
-void QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2) {
+// KDPC.Inserted, at +2, changes under the queue's lock only: a DPC is in the queue once, a timer's too
+bool QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2) {
     std::lock_guard<std::mutex> lock(g_dpc_lock);
+    if (G<uint8_t>(dpc + 2)) return false;
+    G<uint8_t>(dpc + 2) = 1;
     W32(dpc + 0x14, arg1);  // KDPC.SystemArgument1 and 2
     W32(dpc + 0x18, arg2);
     g_dpcs.push_back({dpc, arg1, arg2});
@@ -347,6 +352,13 @@ void QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2) {
         g_dpc_thread = true;
         StartHostThread("dpc", [](X86Context& ctx) { RunDpcs(ctx); });
     }
+    return true;
+}
+
+bool RemoveDpc(uint32_t dpc) {
+    std::lock_guard<std::mutex> lock(g_dpc_lock);
+    G<uint8_t>(dpc + 2) = 0;
+    return std::erase_if(g_dpcs, [dpc](const auto& d) { return d[0] == dpc; }) != 0;
 }
 
 static void TimerLoop() {
@@ -375,7 +387,8 @@ static void TimerLoop() {
         if (auto t = e.apc_thread.lock(); t && e.apc_routine)
             QueueApc(*t, e.apc_routine, e.apc_context, uint32_t(Now100ns()), uint32_t(Now100ns() >> 32));
         if (e.period_ms > 0) {
-            e.deadline += int64_t(e.period_ms) * 1000000;
+            // periods missed while the process was frozen are not made up one by one
+            e.deadline = std::max(e.deadline + int64_t(e.period_ms) * 1000000, now);
             g_timers.push(e);
         } else {
             g_timer_seq.erase(e.timer.get());

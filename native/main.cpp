@@ -227,7 +227,6 @@ void SetForeground(bool on) {
         g_foreground = on;
     }
     g_foreground_cv.notify_all();
-    LOGI("app: %s", on ? "in front" : "in the background");
 }
 
 // SDL's display mode in landscape: the window is not up yet when the settings load
@@ -532,6 +531,16 @@ void Dispatch(const SDL_Event& e) {
     ui::OnEvent(e);
 }
 
+// SDL queues no lifecycle event: it hands them to the watchers alone, on the event loop's thread, then blocks that thread
+// until the app is back. Waited for in the queue they never came, and the game ran on, drawing nothing, behind other apps
+bool SDLCALL OnLifecycle(void*, SDL_Event* e) {
+    if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND || e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        Dispatch(*e);
+        LOGR("app: %s", e->type == SDL_EVENT_DID_ENTER_FOREGROUND ? "in front" : "in the background, the game waits");
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int, char**) {
@@ -550,6 +559,7 @@ int main(int, char**) {
     // a file named perf in the app's folder: the perf log lines, as XBE_PERF gives them on a PC
     if (std::error_code ec; std::filesystem::exists(app::ExeDir() / "perf", ec)) setenv("XBE_PERF", "1", 1);
     logx::Init(LogDir().string(), app::kGame.log);
+    SDL_AddEventWatch(OnLifecycle, nullptr);
 #ifdef XBE_PGO_GENERATE
     g_pgo_path = (LogDir() / "carbon.profraw").string();
     __llvm_profile_set_filename(g_pgo_path.c_str());

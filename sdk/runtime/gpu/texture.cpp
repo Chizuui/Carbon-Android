@@ -1,12 +1,14 @@
 #include "gpu/texture.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
 
 #include "core/log.h"
+#include "gpu/vertex.h"
 #include "kernel/kernel.h"
 
 namespace gpu {
@@ -21,7 +23,7 @@ struct Entry {
 };
 
 // console texture formats (XDK D3DFORMAT values) and how they reach the host
-const Entry kFormats[] = {
+constexpr Entry kFormats[] = {
     {0x00, {"L8", 8, true, false, false, Host::BGRA8}},
     {0x01, {"AL8", 8, true, false, false, Host::BGRA8}},
     {0x02, {"A1R5G5B5", 16, true, false, false, Host::BGRA8}},
@@ -77,6 +79,13 @@ const Entry kFormats[] = {
     {0x40, {"LIN_B8G8R8A8", 32, false, false, false, Host::BGRA8}},
     {0x41, {"LIN_R8G8B8A8", 32, false, false, false, Host::BGRA8}},
 };
+
+// a format's place in kFormats plus one, 0 for none: looked up several times a texture on every draw
+constexpr auto kFormatAt = [] {
+    std::array<uint8_t, 256> at{};
+    for (size_t i = 0; i < std::size(kFormats); i++) at[kFormats[i].id] = uint8_t(i + 1);
+    return at;
+}();
 
 uint32_t Log2(uint32_t v) {
     uint32_t n = 0;
@@ -261,9 +270,8 @@ uint64_t g_epoch = 1;
 }  // namespace
 
 const FormatInfo& Format(uint32_t f) {
-    for (auto& e : kFormats)
-        if (e.id == f) return e.info;
-    return kUnknown;
+    uint32_t at = f < kFormatAt.size() ? kFormatAt[f] : 0;
+    return at ? kFormats[at - 1].info : kUnknown;
 }
 
 bool Describe(uint32_t header, TextureDesc& d) {
@@ -368,9 +376,24 @@ void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, const uint
             }
         return;
     }
+    // A8R8G8B8 and X8R8G8B8 are BGRA8 already: moved a dword at a time, X8's alpha set
+    const bool argb = d.format == 0x06 || d.format == 0x12, xrgb = d.format == 0x07 || d.format == 0x1E;
+    const uint32_t opaque = xrgb ? 0xFF000000u : 0;
+    auto move = [opaque](const uint8_t* p, uint8_t* o) {
+        uint32_t c;
+        std::memcpy(&c, p, 4);
+        c |= opaque;
+        std::memcpy(o, &c, 4);
+    };
     if (d.linear) {
-        for (uint32_t y = 0; y < h; y++)
-            for (uint32_t x = 0; x < w; x++) Texel(d.format, src + y * d.pitch + x * bpp, &out[(y * w + x) * 4]);
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t* p = src + y * d.pitch;
+            uint8_t* o = &out[size_t(y) * w * 4];
+            if (argb || xrgb)
+                for (uint32_t x = 0; x < w; x++) move(p + x * 4, o + x * 4);
+            else
+                for (uint32_t x = 0; x < w; x++) Texel(d.format, p + x * bpp, o + x * 4);
+        }
         return;
     }
     uint32_t mx, my, mz;
@@ -380,7 +403,12 @@ void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, const uint
     for (uint32_t y = 0; y < h; y++) yo[y] = Deposit(y, my);
     for (uint32_t k = 0; k < z; k++) zo[k] = Deposit(k, mz);
     for (uint32_t k = 0; k < z; k++)
-        for (uint32_t y = 0; y < h; y++)
+        for (uint32_t y = 0; y < h; y++) {
+            if (argb || xrgb) {
+                uint8_t* o = &out[(size_t(k) * h + y) * w * 4];
+                for (uint32_t x = 0; x < w; x++) move(src + size_t(xo[x] | yo[y] | zo[k]) * 4, o + x * 4);
+                continue;
+            }
             for (uint32_t x = 0; x < w; x++) {
                 const uint8_t* p = src + size_t(xo[x] | yo[y] | zo[k]) * bpp;
                 uint8_t* o = &out[((size_t(k) * h + y) * w + x) * 4];
@@ -391,6 +419,7 @@ void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, const uint
                     Texel(d.format, p, o);
                 }
             }
+        }
 }
 
 uint32_t LinearColorFormat(uint32_t f) {
@@ -487,18 +516,6 @@ bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, u
 
 // declarations
 
-static uint32_t TypeSize(uint32_t t) {
-    uint32_t kind = t & 15, count = (t >> 4) & 15;
-    switch (kind) {
-        case 0: return 4;                // D3DCOLOR
-        case 1: case 5: return 2 * count;  // shorts
-        case 2: return 4 * count;        // floats
-        case 4: return count;            // bytes
-        case 6: return 4;                // packed 11:11:10
-        default: return 4 * count;
-    }
-}
-
 void ParseDeclaration(VertexShader& vs) {
     int stream = 0;
     uint32_t offset = 0;
@@ -520,7 +537,7 @@ void ParseDeclaration(VertexShader& vs) {
             } else {
                 uint32_t reg = t & 15, type = (t >> 16) & 0xFF;
                 if (type != 0x02) vs.inputs[reg] = {stream, offset, type};  // 0x02 D3DVSDT_NONE
-                offset += type == 0x02 ? 0 : TypeSize(type);
+                offset += type == 0x02 ? 0 : TypeBytes(type);
             }
         } else if (kind == 4) {  // CONSTMEM
             uint32_t count = (t >> 25) & 15, reg = t & 0xFF;

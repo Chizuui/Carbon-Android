@@ -4,6 +4,7 @@
 #include <android/native_window.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <adrenotools/driver.h>
 
 #include <SDL3/SDL.h>
@@ -32,6 +33,7 @@
 #include <backends/imgui_impl_vulkan.h>
 
 #include "app/app.h"
+#include "astc.h"
 #include "common/aspect.h"
 #include "core/diag.h"
 #include "core/log.h"
@@ -43,6 +45,7 @@
 #include "host.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
+#include "mem_sig.h"
 #include "vk_shader.h"
 
 namespace gpu {
@@ -55,6 +58,7 @@ constexpr VkDeviceSize kUboRange = 3072;           // b0 and b1: 192 vertex cons
 constexpr VkDeviceSize kUboAlign = 256;
 constexpr VkFormat kBgra = VK_FORMAT_B8G8R8A8_UNORM;
 constexpr uint32_t kSetsPerPool = 1024;
+constexpr uint32_t kFrameStamps = 4;    // a frame's two command buffers, start and end of each
 constexpr uint32_t kPassStamps = 256;  // perf diagnostic: renderings timed in a listed frame
 // the scale the game's effect buffers are drawn at, at most (VulkanBackend::TargetScale)
 constexpr float kEffectScale = 1.0f;
@@ -371,7 +375,9 @@ void DecodeDxt(Host host, const std::vector<uint8_t>& in, uint32_t row_pitch, ui
                std::vector<uint8_t>& out) {
     uint32_t block = host == Host::BC1 ? 8 : 16;
     uint32_t bw = std::max(1u, (w + 3) / 4), bh = std::max(1u, (h + 3) / 4);
-    out.assign(size_t(w) * h * z * 4, 0);
+    out.resize(size_t(w) * h * z * 4);
+    // every texel is written below but those of blocks the input lacks
+    if (row_pitch < bw * block || in.size() < size_t(row_pitch) * bh * z) std::fill(out.begin(), out.end(), uint8_t(0));
     uint8_t px[64];
     for (uint32_t s = 0; s < z; s++)
         for (uint32_t by = 0; by < bh; by++)
@@ -395,9 +401,12 @@ void DecodeDxt(Host host, const std::vector<uint8_t>& in, uint32_t row_pitch, ui
                     for (int i = 0; i < 6; i++) bits |= uint64_t(b[2 + i]) << (8 * i);
                     for (int i = 0; i < 16; i++) px[i * 4 + 3] = a[(bits >> (3 * i)) & 7];
                 }
-                for (uint32_t y = 0; y < 4 && by * 4 + y < h; y++)
-                    for (uint32_t x = 0; x < 4 && bx * 4 + x < w; x++)
-                        std::memcpy(&out[((size_t(s) * h + by * 4 + y) * w + bx * 4 + x) * 4], px + (y * 4 + x) * 4, 4);
+                size_t row = std::min(4u, w - bx * 4) * 4;
+                for (uint32_t y = 0; y < 4 && by * 4 + y < h; y++) {
+                    uint8_t* o = out.data() + ((size_t(s) * h + by * 4 + y) * w + bx * 4) * 4;
+                    if (row == 16) std::memcpy(o, px + y * 16, 16);  // a fixed size compiles to one move
+                    else std::memcpy(o, px + y * 16, row);
+                }
             }
 }
 
@@ -553,6 +562,10 @@ struct Target {
     uint64_t writes = 0;          // draws, clears and copies into it: a cube of targets copies faces that moved on
     std::vector<uint8_t> read;    // what Sync left in guest memory
     Image fb;                     // copy read by draws that sample the target they render to
+    // the frame's renderings of it that a draw without depth opened, a bit each: those a tested draw came to next, last
+    // frame and so far in this one (Draw)
+    uint64_t pass_frame = 0;
+    uint32_t untested = 0, joined = 0, joining = 0, open_bit = 0;
 };
 
 // a cube whose faces are targets (the car reflection, six faces drawn each frame), copied together
@@ -566,6 +579,7 @@ struct Tex {
     TextureDesc d;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     bool decode = false;  // DXT decoded on the CPU
+    bool astc = false;    // DXT1 as ASTC blocks (astc.h)
     bool headlight_sym = false;  // Carbon's asymmetric HEADLIGHTS texture, balanced on upload
     uint32_t levels = 1;
     uint64_t sig = 0;     // sampled, every frame it is drawn
@@ -604,6 +618,7 @@ struct BlitOptions {
 
 struct DrawTextures {
     TexInfo info[4];
+    TextureDesc desc[4];  // data 0: no texture
     VkImageView view[4] = {};
     VkFormat fmt[4] = {};
     uint32_t levels[4] = {1, 1, 1, 1};
@@ -695,6 +710,14 @@ constexpr uint32_t kSigSampleBytes = 64;
 // whole up to whole_max bytes, else sampled
 uint64_t MemSig(uint32_t data, uint32_t total, uint32_t whole_max = kSigWholeMax) {
     const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(data));
+    if (sig::HasCrc()) {
+        sig::Lanes l;
+        if (total <= whole_max) sig::Add(l, p, total);
+        else
+            for (uint32_t i = 0; i < kSigSamples; i++)
+                sig::Add(l, p + uint64_t(total - kSigSampleBytes) * i / (kSigSamples - 1), kSigSampleBytes);
+        return sig::Finish(l, total);
+    }
     uint64_t sig = Hash(&total, sizeof(total));
     if (total <= whole_max) return Hash(p, total, sig);
     for (uint32_t i = 0; i < kSigSamples; i++) {
@@ -880,8 +903,7 @@ void FillTexelConstants(int i, const TextureDesc& d, const DrawTextures& stages,
 
 void FillTextureConstants(const State& s, const DrawTextures& stages, DrawConstants& c) {
     for (int i = 0; i < 4; i++) {
-        TextureDesc d;
-        if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d)) FillTexelConstants(i, d, stages, c);
+        if (stages.desc[i].data) FillTexelConstants(i, stages.desc[i], stages, c);
         const auto& t = s.tss[size_t(i)];
         c.bump[i][0] = Bits(t[kTssBumpEnvMat00]);
         c.bump[i][1] = Bits(t[kTssBumpEnvMat01]);
@@ -999,7 +1021,9 @@ void LayoutMasks(VkImageLayout l, VkPipelineStageFlags& st, VkAccessFlags& ac) {
             ac = VK_ACCESS_TRANSFER_READ_BIT;
             break;
         case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-            st = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+            // the console's vertex programs read no textures: naming their stage held a tiler's vertex work back until
+            // the fragment work of the rendering before was done
+            st = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             ac = VK_ACCESS_SHADER_READ_BIT;
             break;
         case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
@@ -1049,6 +1073,7 @@ private:
     struct Frame {
         VkCommandPool pool = VK_NULL_HANDLE;
         VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkCommandBuffer spare_cb = VK_NULL_HANDLE;  // the last pass's, when the frame's draws went ahead of it
         Buffer upload;
         VkDeviceSize used = 0;
         uint64_t value = 0;  // the timeline's value once the GPU is past this frame
@@ -1063,8 +1088,8 @@ private:
         uint64_t set_gen = 0;
         bool pools_dirty = false;
         VkSemaphore acquire = VK_NULL_HANDLE;
-        VkQueryPool times = VK_NULL_HANDLE;  // the command buffer's start and end on the GPU, for its load
-        bool timed = false;                  // submitted with both written
+        VkQueryPool times = VK_NULL_HANDLE;  // each command buffer's start and end on the GPU, for its load
+        uint32_t stamps = 0;                 // written since the reset, two a command buffer
         bool pool_clean = true;              // the pool reset, ready to record; under reset_m_
     };
     struct Alloc {
@@ -1180,6 +1205,7 @@ private:
     VkImageView BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
                                  DrawTextures& stages);
     VkImageView BindCubeTargets(int stage, const TextureDesc& d, DrawTextures& stages);
+    bool AsAstc(const TextureDesc& d, const FormatInfo& fi) const;
     bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key);
     void UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours);
     void BuildPipelineKey(const State& s, const Assembled& a, const DrawShaders& sh, PsoKey& k);
@@ -1215,6 +1241,8 @@ private:
     VkQueue queue_ = VK_NULL_HANDLE;
     std::vector<const char*> dev_exts_;
     bool bc_ = false;
+    bool astc_ = false;         // ASTC textures and no BC ones: DXT1 is rewritten as ASTC
+    bool astc_unorm8_ = false;  // and read as 8 bits a channel, not the 16 bit floats a view gives by default
     VkFormat depth_fmt_ = VK_FORMAT_D24_UNORM_S8_UINT;
     bool depth_linear_ = false;
     bool r32f_linear_ = false;
@@ -1302,6 +1330,7 @@ private:
     Alloc last_vc_{};
     const void* last_vc_frame_ = nullptr;
     uint64_t last_vc_epoch_ = 0, upload_epoch_ = 1;
+    std::vector<uint8_t> upload_px_, upload_decoded_;  // UploadTexture's, their room kept
     // samplers lately asked for, most recent first: a draw asks for four
     struct RecentSampler {
         uint8_t ci[sizeof(VkSamplerCreateInfo)];
@@ -1340,6 +1369,7 @@ private:
     double gpu_ns_ = 0;       // GPU time of the command buffers done since the load was last worked out
     bool pass_log_ = false;   // perf diagnostic: this frame's renderings are listed, with their GPU time
     std::vector<std::string> pass_list_;
+    std::vector<uint32_t> pass_draws_;
     VkQueryPool pass_times_ = VK_NULL_HANDLE;
     uint32_t pass_stamps_ = 0;
 };
@@ -1552,6 +1582,8 @@ bool VulkanBackend::PickDevice() {
                 want(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
                 want(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
             }
+            want(VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME);
+            astc_unorm8_ = !std::strcmp(dev_exts_.back(), VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME);
             dynamic_ = dynamic;
             // the 1.1 drivers' timeline extension lost the device on the first submit (Mali-G76): fences there
             timeline_ok_ = api >= VK_API_VERSION_1_2;
@@ -1591,6 +1623,8 @@ bool VulkanBackend::CreateDevice() {
     feats_.textureCompressionBC = f2.features.textureCompressionBC;
     feats_.depthClamp = f2.features.depthClamp;
     bc_ = feats_.textureCompressionBC;
+    feats_.textureCompressionASTC_LDR = !bc_ && f2.features.textureCompressionASTC_LDR;
+    astc_ = feats_.textureCompressionASTC_LDR;
     VkPhysicalDeviceFeatures2 on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, chain()};
     on.features = feats_;
     dr.dynamicRendering = VK_TRUE;
@@ -1635,7 +1669,7 @@ bool VulkanBackend::CreateDevice() {
     vkGetPhysicalDeviceFormatProperties(pd_, VK_FORMAT_R32_SFLOAT, &fp);
     r32f_linear_ = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     LOGI("vulkan: depth %s, BC textures %s", depth_fmt_ == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
-         bc_ ? "on the GPU" : "decoded on the CPU");
+         bc_ ? "on the GPU" : astc_ ? "decoded on the CPU, DXT1 as ASTC" : "decoded on the CPU");
     return true;
 }
 
@@ -1802,6 +1836,7 @@ bool VulkanBackend::CreateFrames() {
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         ai.commandBufferCount = 1;
         VK_CHECK(vkAllocateCommandBuffers(dev_, &ai, &f.cb));
+        VK_CHECK(vkAllocateCommandBuffers(dev_, &ai, &f.spare_cb));
         if (!CreateBuffer(f.upload, kUploadSize,
                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -1812,7 +1847,7 @@ bool VulkanBackend::CreateFrames() {
         if (time_bits_) {
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qi.queryCount = 2;
+            qi.queryCount = kFrameStamps;
             if (vkCreateQueryPool(dev_, &qi, nullptr, &f.times) != VK_SUCCESS) f.times = VK_NULL_HANDLE;
         }
     }
@@ -1822,6 +1857,7 @@ bool VulkanBackend::CreateFrames() {
 
 void VulkanBackend::ResetPools() {
     pthread_setname_np(pthread_self(), "vk pool reset");
+    setpriority(PRIO_PROCESS, 0, 0);  // not the render thread's, which made it
     for (;;) {
         Frame* f;
         {
@@ -1969,6 +2005,9 @@ bool VulkanBackend::CreateImage(Image& im, VkFormat fmt, uint32_t w, uint32_t h,
     vi.format = fmt;
     vi.subresourceRange = {VkImageAspectFlags(im.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0,
                            levels, 0, layers};
+    VkImageViewASTCDecodeModeEXT decode{VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT};
+    decode.decodeMode = VK_FORMAT_R8G8B8A8_UNORM;
+    if (fmt == VK_FORMAT_ASTC_4x4_UNORM_BLOCK && astc_unorm8_) vi.pNext = &decode;
     if (usage & VK_IMAGE_USAGE_SAMPLED_BIT) vkCreateImageView(dev_, &vi, nullptr, &im.view);
     if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -2051,9 +2090,10 @@ void VulkanBackend::Begin() {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(Cb(), &bi);
-    if (VkQueryPool q = CurrentFrame().times) {
-        vkCmdResetQueryPool(Cb(), q, 0, 2);
-        vkCmdWriteTimestamp(Cb(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, q, 0);
+    Frame& f = CurrentFrame();
+    if (f.times) {
+        if (!f.stamps) vkCmdResetQueryPool(f.cb, f.times, 0, kFrameStamps);
+        vkCmdWriteTimestamp(f.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, f.times, f.stamps++);
     }
     rendering_ = false;
     rend_color_ = rend_depth_ = nullptr;
@@ -2119,16 +2159,19 @@ void VulkanBackend::WaitValue(uint64_t v) {
 // the frame's garbage freed and its pools reset, once the GPU is past it
 void VulkanBackend::ResetFrame(Frame& f) {
     WaitValue(f.value);
-    if (f.timed) {
-        f.timed = false;
-        uint64_t t[2];
-        if (vkGetQueryPoolResults(dev_, f.times, 0, 2, sizeof(t), t, sizeof(t[0]), VK_QUERY_RESULT_64_BIT) ==
+    if (f.stamps) {
+        uint64_t t[kFrameStamps];
+        if (vkGetQueryPoolResults(dev_, f.times, 0, f.stamps, sizeof(t), t, sizeof(t[0]), VK_QUERY_RESULT_64_BIT) ==
             VK_SUCCESS) {
             uint64_t mask = time_bits_ >= 64 ? ~0ull : (1ull << time_bits_) - 1;
-            double ns = double((t[1] - t[0]) & mask) * props_.limits.timestampPeriod;
+            auto at = [&](uint32_t i) { return (t[i] - t[0]) & mask; };
+            uint64_t ticks = at(f.stamps - 1);
+            if (f.stamps == kFrameStamps && at(2) > at(1)) ticks -= at(2) - at(1);  // idle between the two submits
+            double ns = double(ticks) * props_.limits.timestampPeriod;
             gpu_ns_ += ns;
             g_perf.gpu_ns += uint64_t(ns);
         }
+        f.stamps = 0;
     }
     for (Image& im : f.images) Destroy(im);
     for (Buffer& b : f.buffers) Destroy(b);
@@ -2151,8 +2194,7 @@ void VulkanBackend::Submit(bool wait, bool present) {
     EndRender();
     Frame& f = CurrentFrame();
     if (f.times) {
-        vkCmdWriteTimestamp(f.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f.times, 1);
-        f.timed = true;
+        vkCmdWriteTimestamp(f.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f.times, f.stamps++);
     }
     vkEndCommandBuffer(f.cb);
     uint64_t signal = ++value_;
@@ -2256,9 +2298,12 @@ bool VulkanBackend::BeginRender(Image* color, Image* depth) {
         g_perf.pass_px += uint64_t(any->w) * any->h * ((color ? 1 : 0) + (depth ? 1 : 0));
         if (pass_log_ && pass_times_ && pass_stamps_ < kPassStamps - 1) {
             char line[64];
-            std::snprintf(line, sizeof(line), "%s%s", color ? "c" : "", depth ? "d" : "");
-            std::snprintf(line + std::strlen(line), sizeof(line) - std::strlen(line), " %ux%u", any->w, any->h);
+            // the attachments by a few bits of their address, a star on one that starts cleared
+            auto id = [](const Image* im) { return im ? unsigned(uintptr_t(im) >> 4 & 0xFFF) : 0; };
+            std::snprintf(line, sizeof(line), "%s%s %ux%u %03X%s/%03X%s", color ? "c" : "", depth ? "d" : "", any->w, any->h,
+                          id(color), color && color->pending ? "*" : "", id(depth), depth && depth->pending ? "*" : "");
             pass_list_.push_back(line);
+            pass_draws_.push_back(0);
             vkCmdWriteTimestamp(Cb(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pass_times_, pass_stamps_++);
         }
     }
@@ -2590,7 +2635,7 @@ VkPipeline VulkanBackend::FullScreenPipeline(const char* hlsl, const char* ps_en
 
 // shadercache/preload.bin: its header, then records, each a tag and what it lists
 constexpr uint32_t kListMagic = 0x4C50574D;  // "MWPL"
-constexpr uint32_t kListVersion = 1;
+constexpr uint32_t kListVersion = 2;
 constexpr uint32_t kListShader = 1, kListPipeline = 2;  // a record's tag: a shader's key and hash, a PsoKey
 
 VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps) {
@@ -2669,14 +2714,27 @@ VkPipeline VulkanBackend::BuildPipeline(const PsoKey& k, VkShaderModule vs, VkSh
     VkStencilOpState so{StencilOp(k.sfail), StencilOp(k.spass), StencilOp(k.szfail), Cmp(k.sfunc), k.smask, k.swmask, 0};
     ds.front = ds.back = so;
     VkPipelineColorBlendAttachmentState ba{};
-    ba.blendEnable = k.blend;
-    ba.srcColorBlendFactor = Blend(k.src, false);
-    ba.dstColorBlendFactor = Blend(k.dst, false);
-    ba.colorBlendOp = BlendOp(k.op);
-    ba.srcAlphaBlendFactor = Blend(k.src, true);
-    ba.dstAlphaBlendFactor = Blend(k.dst, true);
-    ba.alphaBlendOp = BlendOp(k.op);
-    ba.colorWriteMask = k.wmask;
+    if (k.wmask == VK_COLOR_COMPONENT_A_BIT) {
+        // Some Mali drivers drop or mis-handle alpha-only colorWriteMask (0x8); emulate it via full mask + blend
+        // that preserves RGB (0 * src + 1 * dst) while writing alpha.
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+        ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.colorBlendOp = VK_BLEND_OP_ADD;
+        ba.srcAlphaBlendFactor = k.blend ? Blend(k.src, true) : VK_BLEND_FACTOR_ONE;
+        ba.dstAlphaBlendFactor = k.blend ? Blend(k.dst, true) : VK_BLEND_FACTOR_ZERO;
+        ba.alphaBlendOp = k.blend ? BlendOp(k.op) : VK_BLEND_OP_ADD;
+        ba.colorWriteMask = 0xF;
+    } else {
+        ba.blendEnable = k.blend;
+        ba.srcColorBlendFactor = Blend(k.src, false);
+        ba.dstColorBlendFactor = Blend(k.dst, false);
+        ba.colorBlendOp = BlendOp(k.op);
+        ba.srcAlphaBlendFactor = Blend(k.src, true);
+        ba.dstAlphaBlendFactor = Blend(k.dst, true);
+        ba.alphaBlendOp = BlendOp(k.op);
+        ba.colorWriteMask = k.wmask;
+    }
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = k.has_rt ? 1 : 0;
     cb.pAttachments = &ba;
@@ -2781,6 +2839,7 @@ void VulkanBackend::StartPreload() {
         if (!passes.count(key)) passes[key] = PipelinePass(k);
     }
     std::thread([this, shaders = listed_shaders_, pipes = listed_pipes_, passes = std::move(passes)]() mutable {
+        setpriority(PRIO_PROCESS, 0, 4);  // behind the frame's threads
         Preload(std::move(shaders), std::move(pipes), std::move(passes));
     }).detach();
     listed_shaders_.clear();
@@ -3062,13 +3121,14 @@ Image* VulkanBackend::Feedback(Target& t) {
 
 // a depth buffer drawn as colour into another depth buffer's memory: copied as depth
 bool VulkanBackend::DepthCopy(const State& s) {
-    TextureDesc d;
-    if (!s.rt.header || !s.textures[0] || !Describe(s.textures[0], d) || Format(d.format).depth || d.cube ||
-        d.depth != 1)
-        return false;
+    if (!s.rt.header || !s.textures[0]) return false;
+    // asked on every draw: hardly one draws to a depth buffer's memory
     auto di = targets_.find(TargetMapKey(mem::VirtualFromPhysical(s.rt.data), true));
+    TextureDesc d;
+    if (di == targets_.end() || !Describe(s.textures[0], d) || Format(d.format).depth || d.cube || d.depth != 1)
+        return false;
     auto si = targets_.find(TargetMapKey(d.data, true));
-    if (di == targets_.end() || si == targets_.end() || di == si) return false;
+    if (si == targets_.end() || di == si) return false;
     Target& dst = di->second;
     Target& src = si->second;
     Alloc cb = Constants(nullptr, 0);
@@ -3118,6 +3178,7 @@ Image* VulkanBackend::CopySource(Target& t, Image& down) {
 bool VulkanBackend::ReadBack(Image& im, uint32_t w, uint32_t h, std::vector<uint8_t>& out) {
     Buffer rb;
     if (!CreateBuffer(rb, VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) return false;
+    EndRender();  // the image may be a copy source already, and the rendering under way another's
     VkBufferImageCopy c{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
     vkCmdCopyImageToBuffer(Cb(), im.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buf, 1, &c);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -3214,12 +3275,19 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
     return t.img.view;
 }
 
+// a DXT1 texture that ASTC can hold as it stands in guest memory
+bool VulkanBackend::AsAstc(const TextureDesc& d, const FormatInfo& fi) const {
+    return astc_ && fi.host == Host::BC1 && d.depth == 1 &&
+           !astc::HasCutout(static_cast<const uint8_t*>(kernel::HostPtr(d.data)), TotalSize(d));
+}
+
 bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key) {
     Retire(tx.img);
     tx = Tex{};
     tx.d = d;
     bool bc = fi.compressed;
-    tx.decode = bc && !bc_;
+    tx.astc = AsAstc(d, fi);
+    tx.decode = bc && !bc_ && !tx.astc;
     switch (fi.host) {
         case Host::BC1: tx.fmt = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;
         case Host::BC2: tx.fmt = VK_FORMAT_BC2_UNORM_BLOCK; break;
@@ -3228,6 +3296,7 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
         default: tx.fmt = kBgra; break;
     }
     if (tx.decode) tx.fmt = kBgra;
+    if (tx.astc) tx.fmt = VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
     uint32_t w = d.width, h = d.height;
     tx.levels = d.levels;
     if (bc && ((w & 3) || (h & 3))) {
@@ -3249,9 +3318,9 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
     auto t = std::chrono::steady_clock::now();
     Transition(tx.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     uint32_t faces = d.cube ? 6 : 1;
-    std::vector<uint8_t> px, decoded;
+    std::vector<uint8_t>&px = upload_px_, &decoded = upload_decoded_;
     bool bc = fi.compressed && !tx.decode;
-    uint32_t block = fi.host == Host::BC1 ? 8 : 16;
+    uint32_t block = fi.host == Host::BC1 && !tx.astc ? 8 : 16;
     for (uint32_t f = 0; f < faces; f++)
         for (uint32_t l = 0; l < tx.levels; l++) {
             uint32_t pitch;
@@ -3272,6 +3341,14 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
             if (tx.decode) {
                 DecodeDxt(fi.host, px, pitch, mw, mh, md, decoded);
                 pitch = mw * 4;
+                src = &decoded;
+            } else if (tx.astc) {
+                uint32_t bw = std::max(1u, (mw + 3) / 4), bh = pitch ? uint32_t(px.size() / pitch) : 0;
+                decoded.assign(size_t(bw) * bh * 16, 0);
+                for (uint32_t y = 0; y < bh; y++)
+                    for (uint32_t x = 0; x < std::min(bw, pitch / 8); x++)
+                        astc::FromDxt1(&px[size_t(y) * pitch + x * 8], &decoded[(size_t(y) * bw + x) * 16]);
+                pitch = bw * 16;
                 src = &decoded;
             }
             // rows as Vulkan reads them packed: block rows for DXT, texel rows else
@@ -3323,10 +3400,23 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
         bool turn = total > kSigSamples * kSigSampleBytes && (presents_ + (d.data >> 7)) % every == 0;
         uint64_t whole = turn ? MemSig(d.data, total) ^ extra : t.whole;
         if (sig != t.sig || whole != t.whole || !same || t.headlight_sym != headlight_sym) {
+            // new texels may have transparent ones where the old had none, or the other way round
+            if (same && astc_ && t.astc != AsAstc(d, fi)) {
+                if (!CreateTexture(t, d, fi, key)) return VK_NULL_HANDLE;
+                t.frame = presents_ + 1;
+                t.palette = palette.hash;
+            }
             t.sig = sig;
             t.whole = turn ? whole : MemSig(d.data, total) ^ extra;
             t.calm = 0;
             t.headlight_sym = headlight_sym;
+            if (headlight_sym) {
+                static unsigned logged = 0;
+                if (logged < 4) {
+                    ++logged;
+                    LOGR("vulkan: balanced Carbon headlight texture %08X", d.data);
+                }
+            }
             UploadTexture(t, d, fi, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), palette.va ? palette.colours : nullptr);
         } else if (turn && t.calm < kCalmTurns) {
             t.calm++;
@@ -3347,17 +3437,27 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     stages.wide[stage] = 0;
     stages.fmt[stage] = kBgra;
     stages.levels[stage] = 1;
-    TextureDesc d;
+    TextureDesc& d = stages.desc[stage];
     if (!s.textures[size_t(stage)] || !Describe(s.textures[size_t(stage)], d)) return VK_NULL_HANDLE;
     const FormatInfo& fi = Format(d.format);
     info.kind = TextureKind(d);
     info.rect = d.linear;
+    const uint32_t source = s.texture_sources[size_t(stage)] ? s.texture_sources[size_t(stage)] : s.textures[size_t(stage)];
+    constexpr uint32_t kReflectionsOff = 3;
+    // Preserve the garage environment unless reflections are off.
+    if (game::Opt().reflections == kReflectionsOff && source == game::g_garage_env_tex.load()) {
+        static unsigned reported = 0;
+        if (reported < 4) {
+            ++reported;
+            LOGR("vulkan: garage environment fallback object=%08X data=%08X cube=%u", source, d.data, unsigned(d.cube));
+        }
+        return d.cube ? env_off_.view : env_off_2d_.view;
+    }
     auto tit = targets_.find(TargetMapKey(d.data, fi.depth));
     if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed)
         return BindTargetTexture(s, stage, d, tit->second, true, stages);
     // CAR REFLECTIONS / ROAD REFLECTIONS off: the game draws them no more, and the stage reads a fixed opaque image
     // instead of the last one drawn
-    constexpr uint32_t kReflectionsOff = 3;
     // by address too: a cube never drawn since the start would read its memory, never written
     // and by texture object: at OFF the env block (almost) never runs, so no face target is ever created and
     // g_env_cube stays 0 — the data checks above cannot recognise the stage, and it would fall through to the
@@ -3365,15 +3465,9 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     // the paint's env stage, so matching their objects is exact.
     if (d.cube && game::Opt().reflections == kReflectionsOff &&
         (tit != targets_.end() || cubes_.count(d.data) || d.data == game::g_env_cube.load() ||
-         s.textures[size_t(stage)] == game::g_env_cube_tex.load() ||
-         s.textures[size_t(stage)] == game::g_static_env_tex.load()))
+         source == game::g_env_cube_tex.load() ||
+         source == game::g_static_env_tex.load()))
         return env_off_.view;
-    // the garage/frontend env map (0x45C8A8): a shipped static env texture, bound as the paint's env stage
-    // outside the race world at any reflection setting. Its bright sky washes the paint flat white, the same
-    // way the other env textures did before they were matched — dark grey here too, never the shipped sky.
-    // Matched on the object alone, not on d.cube: Describe may report it as a single face, not a cube.
-    if (s.textures[size_t(stage)] == game::g_garage_env_tex.load())
-        return d.cube ? env_off_.view : env_off_2d_.view;
     if (!d.cube && !game::Opt().road_reflections && d.data && d.data == game::g_road_reflection.load())
         return road_off_.view;
     if (tit != targets_.end() && d.cube && !fi.depth && !fi.compressed) {
@@ -3455,7 +3549,7 @@ void VulkanBackend::KeyDepthStencil(const State& s, const Assembled& a, PsoKey& 
         k.szfail = SimpleState(s, kMStencilZFail);
         k.spass = SimpleState(s, kMStencilPass);
     }
-    if (a.topology == Topology::Triangles && SimpleState(s, kMSolidOffsetEnable)) {
+    if (k.zen && a.topology == Topology::Triangles && SimpleState(s, kMSolidOffsetEnable)) {
         float off = Bits(SimpleState(s, kMDepthOffset));
         float zsc = s.zscale != 0.0f ? s.zscale : kDepth24Max;
         float bias = off * kDepth24Max / zsc;
@@ -3516,6 +3610,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     if (!rt && !ds) return;
     if (rt && LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
+    Target* open_ds = draw_ds_;
     draw_rt_ = rt;
     draw_ds_ = ds;
 
@@ -3526,6 +3621,34 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
     DrawTextures stages;
     if (!BindStageTextures(s, stages) || !draw_rt_ && !draw_ds_) return;
+    if (!draw_rt_) rt = nullptr;  // released while the textures were bound
+    // a draw without depth or stencil test in a rendering that has a depth buffer: it stays attached, unused. Leaving it
+    // out ended the rendering, and a tiler stored and loaded the whole frame around every untested draw
+    if (!ds && rt && open_ds && rendering_ && rend_color_ == &rt->img && rend_depth_ == &open_ds->img) draw_ds_ = open_ds;
+    // and one that opens the rendering of a target just cleared with its depth takes the depth along, which costs
+    // nothing as it starts cleared: the first tested draw after it ended the rendering, the colour stored and loaded
+    // for it. Checked after the textures: a depth one of them reads has had its clear done
+    if (!draw_ds_ && rt && (!rendering_ || rend_color_ != &rt->img)) {
+        Target* zs = s.zs.data ? FindTarget(s.zs, true) : nullptr;
+        if (zs && zs->img.pending && zs->w == rt->w && zs->h == rt->h) draw_ds_ = zs;
+    }
+    // and one whose rendering a tested draw broke the last time this target was drawn: the frame taken up again after the
+    // reflections, a few untested draws first. A depth in another layout is being read, and is left out
+    if (rt) {
+        if (rt->pass_frame != presents_ + 1) {
+            rt->pass_frame = presents_ + 1;
+            rt->joined = rt->joining;
+            rt->untested = rt->joining = rt->open_bit = 0;
+        }
+        if (!rendering_ || rend_color_ != &rt->img) {
+            rt->open_bit = ds ? 0 : 1u << std::min(rt->untested++, 31u);
+            Target* zs = !draw_ds_ && rt->joined & rt->open_bit && s.zs.data ? FindTarget(s.zs, true) : nullptr;
+            if (zs && zs->w == rt->w && zs->h == rt->h && zs->img.layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                draw_ds_ = zs;
+        } else if (ds) {
+            rt->joining |= rt->open_bit;
+        }
+    }
     // BLOOM off: the glow, the frame shrunk to 160x120 and blurred, is not added back onto the frame (ONE + ONE)
     if (!game::Opt().bloom && stages.small && draw_rt_ && draw_rt_->gw == guest_w_ && draw_rt_->gh == guest_h_ &&
         SimpleState(s, kMBlendEnable) && SimpleState(s, kMSrcBlend) == kBlendOne && SimpleState(s, kMDestBlend) == kBlendOne)
@@ -3638,6 +3761,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (!BeginRender(draw_rt_ ? &draw_rt_->img : nullptr, draw_ds_ ? &draw_ds_->img : nullptr)) return;
     if (draw_rt_) draw_rt_->drawn = true, draw_rt_->writes++;
     if (draw_ds_) draw_ds_->drawn = true;
+    if (pass_log_ && !pass_draws_.empty()) pass_draws_.back()++;
     vkCmdBindPipeline(Cb(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     BindSet(set, vc.off, dc.off);
     Target& bt = draw_rt_ ? *draw_rt_ : *draw_ds_;
@@ -3800,6 +3924,7 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
                            {int32_t(dx), int32_t(dy), 0},
                            {r - l, b - t, 1}});
     }
+    EndRender();  // both may have their layouts already, and the rendering under way be another's
     if (!regions.empty())
         vkCmdCopyImage(Cb(), src_t->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_t->img.image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(regions.size()), regions.data());
@@ -4117,6 +4242,7 @@ void VulkanBackend::SavePipelineCache() {
     {
         std::ofstream f(tmp, std::ios::binary);
         f.write(blob.data(), std::streamsize(size));
+        if (!f.flush()) return;  // a full disk: the good one stays
     }
     std::error_code ec;
     std::filesystem::rename(tmp, p, ec);
@@ -4129,11 +4255,21 @@ void VulkanBackend::Present(const Surface& front) {
     // the brightness curve lives in the LUT's second row, so a changed brightness re-bakes it
     float brightness = float(std::clamp<uint32_t>(game::Opt().brightness, 50, 200)) / 100.0f;
     if (ramp_dirty_ || brightness != lut_brightness_) UploadGammaRamp();
+    // the frame's draws go to the GPU now: only the last pass needs the swap chain's image, and in one submit with it
+    // they waited for the display to give one back
+    Submit(false, false);
+    std::swap(CurrentFrame().cb, CurrentFrame().spare_cb);
+    Begin();
     uint32_t index = 0;
     auto at = std::chrono::steady_clock::now();
     bool shown = AcquireImage(index);
     g_perf.acquire_ns += SinceNs(at);
     if (shown) {
+        if (pass_log_ && pass_times_ && pass_stamps_ < kPassStamps - 1) {
+            pass_list_.push_back("present");
+            pass_draws_.push_back(1);
+            vkCmdWriteTimestamp(Cb(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pass_times_, pass_stamps_++);
+        }
         present_index_ = index;
         DrawFrame(t, index);
     }
@@ -4152,7 +4288,7 @@ void VulkanBackend::Present(const Surface& front) {
             uint64_t mask = time_bits_ >= 64 ? ~0ull : (1ull << time_bits_) - 1;
             for (size_t i = 0; i < pass_list_.size() && i + 1 < t.size(); i++) {
                 char ms[32];
-                std::snprintf(ms, sizeof(ms), " %.2f", double((t[i + 1] - t[i]) & mask) * props_.limits.timestampPeriod / 1e6);
+                std::snprintf(ms, sizeof(ms), " %u: %.2f", pass_draws_[i], double((t[i + 1] - t[i]) & mask) * props_.limits.timestampPeriod / 1e6);
                 out += " [" + pass_list_[i] + ms + "]";
             }
         }
@@ -4170,6 +4306,7 @@ void VulkanBackend::Present(const Surface& front) {
         if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
     }
     pass_list_.clear();
+    pass_draws_.clear();
     pass_stamps_ = 0;
     pass_log_ = diag::Perf() && time_bits_ && presents_ % 600 == 599;
     presents_++;
